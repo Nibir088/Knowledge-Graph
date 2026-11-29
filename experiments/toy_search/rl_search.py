@@ -14,7 +14,8 @@ Agent (PPO, small CNN)
   actions      shift 1/4 or 1/2 window in 8 directions, jump (most likely unexplored place),
                stop(found), stop(not found)
   reward       found: box IoU of the object region; correct "not there": +1;
-               wrong answer: -0.5; each look: -0.02; budget used up: rule decision - 0.2
+               missed object: --miss (default -0.5); false alarm: --false-alarm (-0.5);
+               each look: -0.02; budget used up: rule decision - 0.2
 
 Training scenes use other animals than the test scenes. A new claimed point is drawn for
 every training episode, so a few hundred scenes give unlimited episodes.
@@ -43,7 +44,8 @@ NG = len(GRID)
 POOL = 4                                    # 160 x 160 cells -> 40 x 40 observation maps
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 N_ACT = 19                                  # 0-7 shift 1/4, 8-15 shift 1/2, 16 jump, 17 found, 18 not found
-STEP_COST, WRONG, TIMEOUT = 0.02, -0.5, -0.2
+STEP_COST, TIMEOUT = 0.02, -0.2
+REWARD = {"false_alarm": -0.5, "miss": -0.5}   # set from --false-alarm / --miss
 N_SCALARS = 8
 
 
@@ -139,8 +141,8 @@ class Env:
         reg = self._region()
         box = T.region_box(reg) if reg is not None else None
         if self.scene["box"] is None:
-            return reg, box, WRONG
-        return reg, box, T.iou(box, self.scene["box"]) if box else WRONG
+            return reg, box, REWARD["false_alarm"]
+        return reg, box, T.iou(box, self.scene["box"]) if box else REWARD["miss"]
 
     def step(self, a):
         """Returns reward, done."""
@@ -150,7 +152,7 @@ class Env:
             return self.decide_found()[2], True
         if a == 18:                                            # stop: not there
             self.done, self.decision = True, "not_found"
-            return (1.0 if self.scene["box"] is None else WRONG), True
+            return (1.0 if self.scene["box"] is None else REWARD["miss"]), True
         ix, iy = ep.pos
         if a < 16:
             dx, dy = DIRS[a % 8]
@@ -170,7 +172,7 @@ class Env:
                 r += self.decide_found()[2] + TIMEOUT
             else:
                 self.decision = "uncertain"
-                r += (1.0 if self.scene["box"] is None else WRONG) + TIMEOUT
+                r += (1.0 if self.scene["box"] is None else REWARD["miss"]) + TIMEOUT
         return r, self.done
 
 
@@ -294,8 +296,17 @@ def main():
     ap.add_argument("--n-train-neg", type=int, default=40)
     ap.add_argument("--updates", type=int, default=300)
     ap.add_argument("--no-sam", action="store_true")
+    ap.add_argument("--miss", type=float, default=-0.5, help="reward for saying 'not there' when the object exists")
+    ap.add_argument("--false-alarm", type=float, default=-0.5, help="reward for saying 'found' when nothing is there")
+    ap.add_argument("--seed", type=int, default=0, help="training seed")
+    ap.add_argument("--cache-dir", type=Path, help="where cache_test.npz / cache_train.npz are (default: --out)")
+    ap.add_argument("--threads", type=int, default=0, help="torch threads (0 = default)")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+    REWARD.update(miss=args.miss, false_alarm=args.false_alarm)
+    if args.threads:
+        torch.set_num_threads(args.threads)
+    cache_dir = args.cache_dir or args.out
     log_f = open(args.out / "log.txt", "a")
 
     def log(msg):
@@ -311,7 +322,7 @@ def main():
     # test scenes: identical to run_toy_search.py (same seed and objects)
     t = time.time()
     test = T.make_scenes(test_objs, args.n_test_neg, seed=0)
-    test_cache_f = args.out / "cache_test.npz"
+    test_cache_f = cache_dir / "cache_test.npz"
     if test_cache_f.exists():
         z = np.load(test_cache_f)
         test_caches = {s["id"]: {"p": z["p"][s["id"]], "cs": z["cs"][s["id"]]} for s in test}
@@ -323,7 +334,7 @@ def main():
 
     # training scenes: other animals; built in chunks, images dropped after caching
     t = time.time()
-    train_cache_f = args.out / "cache_train.npz"
+    train_cache_f = cache_dir / "cache_train.npz"
     if train_cache_f.exists():
         z = np.load(train_cache_f, allow_pickle=True)
         train = list(z["meta"])
@@ -343,7 +354,8 @@ def main():
 
     # train
     t = time.time()
-    net = train_ppo(train, caches, args.updates, log=log)
+    log(f"rewards: {REWARD}, step cost {STEP_COST}, seed {args.seed}")
+    net = train_ppo(train, caches, args.updates, seed=args.seed, log=log)
     torch.save(net.state_dict(), args.out / "policy.pt")
     log(f"training: {time.time() - t:.0f} s")
 
