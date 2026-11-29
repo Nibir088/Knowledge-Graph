@@ -325,7 +325,8 @@ def main():
     test_cache_f = cache_dir / "cache_test.npz"
     if test_cache_f.exists():
         z = np.load(test_cache_f)
-        test_caches = {s["id"]: {"p": z["p"][s["id"]], "cs": z["cs"][s["id"]]} for s in test}
+        zp, zc = z["p"], z["cs"]                                # read each array once
+        test_caches = {s["id"]: {"p": zp[s["id"]], "cs": zc[s["id"]]} for s in test}
     else:
         test_caches = {s["id"]: build_cache(s, scorer) for s in test}
         np.savez(test_cache_f, p=np.stack([test_caches[s["id"]]["p"] for s in test]),
@@ -337,8 +338,8 @@ def main():
     train_cache_f = cache_dir / "cache_train.npz"
     if train_cache_f.exists():
         z = np.load(train_cache_f, allow_pickle=True)
-        train = list(z["meta"])
-        caches = {s["id"]: {"p": z["p"][i], "cs": z["cs"][i]} for i, s in enumerate(train)}
+        train, zp, zc = list(z["meta"]), z["p"], z["cs"]        # read each array once
+        caches = {s["id"]: {"p": zp[i], "cs": zc[i]} for i, s in enumerate(train)}
     else:
         train, caches = [], {}
         n_neg_chunk = max(1, -(-args.n_train_neg * 10 // max(1, len(train_objs))))
