@@ -184,3 +184,9 @@ python scripts/map_sources.py --raw /scratch/wyr6fx/knowledge-graph/raw --year 2
 
 Node types, relations, levels and rules of the graph: [docs/ontology.md](docs/ontology.md)
 (machine-readable: `configs/ontology.yaml`).
+
+## Location-correction agents
+
+How each node's claimed location is checked and corrected against 2025 imagery (search
+with a fixed 500 × 500 px window, Grad-CAM, rule-based / Bayesian / RL policies):
+[docs/agent_search.md](docs/agent_search.md) (draft).
