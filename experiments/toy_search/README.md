@@ -61,3 +61,30 @@ IoU is over found scenes. SAM takes ~5 s per call on CPU.
 
 Remaining failures: 2 animals not found (scenes 12, 39); SAM sometimes outlines a part
 (scene 7: only the ear).
+
+## Test 3: reinforcement learning (`rl_search.py`)
+
+PPO agent (small CNN) with the same actions as the rule agent. Trained on 208 scenes with
+other animals (160 with an animal, 48 empty), 500 updates (~330k steps, 23 min on CPU).
+Reward: box IoU when it stops on an object, +1 for a correct "not there", −0.5 for a wrong
+answer, −0.02 per look. All methods use the same window grid (centres every 125 px) and the
+same cached model outputs, on the same 50 test scenes.
+
+```
+HF_HUB_DISABLE_XET=1 python3 rl_search.py --pets val.parquet --out out_rl/ --updates 500
+```
+
+| Method | Found | Error before → after | Box IoU ≥ 0.5 | Median outline IoU | Looks (animal / empty scene) |
+|---|---:|---:|---:|---:|---:|
+| Agent v2 (rules) | 0.93 | 307 → 54 px | 0.80 | 0.57 | 3.2 / 9.9 |
+| RL | 0.88 | 307 → 64 px | 0.68 | 0.58 | 3.6 / 3.4 |
+| Agent v2 + SAM | 0.93 | 307 → 39 px | 0.83 | 0.77 | 3.2 / 9.9 |
+| RL + SAM | 0.88 | 307 → 28 px | 0.85 | 0.81 | 3.6 / 3.4 |
+| Exhaustive | 0.95 | 307 → 53 px | 0.68 | 0.55 | 16.6 |
+
+All methods correct on every empty scene.
+
+**Finding.** The RL agent learned to give up early on empty scenes (3.4 looks instead of the
+full budget of 10), but it also gives up too early on 3 scenes with an animal that the rule
+agent found (scenes 27, 33, 34). Next: a larger penalty for a missed object, longer training,
+several seeds.
