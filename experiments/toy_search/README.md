@@ -88,3 +88,24 @@ All methods correct on every empty scene.
 full budget of 10), but it also gives up too early on 3 scenes with an animal that the rule
 agent found (scenes 27, 33, 34). Next: a larger penalty for a missed object, longer training,
 several seeds.
+
+### RL with fixes: miss penalty −1, 1,000 updates, 3 seeds
+
+```
+python3 rl_search.py --pets val.parquet --cache-dir out_rl --out out_rl2/seed0 --seed 0 --updates 1000 --miss -1.0
+```
+
+| Method | Found | Error after (median) | Box IoU ≥ 0.5 | Median outline IoU | Looks (animal / empty) |
+|---|---:|---:|---:|---:|---:|
+| Agent v2 (rules) | 0.93 | 54 px | 0.80 | 0.57 | 3.2 / 9.9 |
+| RL, old (miss −0.5, 500 updates) | 0.88 | 64 px | 0.68 | 0.58 | 3.6 / 3.4 |
+| **RL, new (mean of 3 seeds)** | 0.92 ± 0.04 (0.88–0.95) | 52 px | 0.77 | 0.56 | 4.2 / 4.1 |
+| Agent v2 + SAM | 0.93 | 39 px | 0.83 | 0.77 | 3.2 / 9.9 |
+| **RL new + SAM (mean of 3 seeds)** | 0.92 | 23 px | 0.80 | 0.83 | 4.2 / 4.1 |
+
+All correct on every empty scene. Training: ~64 min per seed (1 CPU thread).
+
+**Finding.** The larger miss penalty removed most early give-ups: RL now finds as many
+animals as the rules on average (best seed 95 %, worst 88 %). It still stops after ~4 looks
+on empty scenes instead of 10, but now spends one more look than the rules on scenes with an
+animal. Scenes 7 and 27 are missed by every seed.
