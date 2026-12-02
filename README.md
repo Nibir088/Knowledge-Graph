@@ -159,9 +159,11 @@ loop are dropped), f_e sums to 1. ECHO outfall coordinates are decimal degrees i
 packed DMS in NC; the format is chosen per state. San Joaquin (HUC4 1804, 2018 test): 385,037
 reaches, 20,955 waterbodies, 919 CAFOs, 26 sewage plants (25 linked to water), 28 s.
 
-Check it on satellite imagery (`<graph>/graph_map.html`). Layers marked GIVEN are taken from the
-data as published; layers marked BUILT were constructed by a rule (bright, dashed or thick; click
-for the rule's inputs). Every edge type is its own layer. `--detail-huc8` picks the watersheds
+Check it on satellite imagery (`<graph>/graph_map.html`), drawn as a graph: every node is one
+point (reach = midpoint of its flowline, waterbody/HUC = a point inside, CAFO/plant = its point) and
+every edge a straight arrow between two node points. GIVEN edges are taken from the data as
+published (thin); BUILT edges were constructed by a rule (dashed, bright; click for the rule's
+inputs). Every edge type is its own layer; the NHD shapes are background layers, off by default. `--detail-huc8` picks the watersheds
 drawn in full (all reaches, lakes, lake/pond/CAFO edges); default: the HUC8 with most sewage plants.
 
 ```bash
