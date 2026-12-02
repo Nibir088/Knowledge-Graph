@@ -25,7 +25,8 @@ Edges (one table each in <out>/edges/<type>.parquet; columns src, dst, src_type,
                   (the HUC12 that holds the reach midpoint / waterbody interior point / facility point)
   outlet          huc12 -> reach: the reach where the HUC12's water leaves it (lowest HydroSeq inside)
 
-Also writes <out>/graph_report.md (counts, checks, assumptions) and <out>/graph_meta.json.
+Also writes <out>/graph_report.md (counts, checks, assumptions), <out>/graph_meta.json and
+<out>/review/dropped_flows_to.parquet (lake edges left out). Map: scripts/map_source_graph.py.
 """
 
 from __future__ import annotations
@@ -171,10 +172,11 @@ def build_water(raw, hu4s, include_swamps, rep):
     loop = wflow["src"].map(comp).notna() & (wflow["src"].map(comp) == wflow["dst"].map(comp))
     rep.add(f"{int(loop.sum()):,} lake shortcut edges dropped: they close a loop (channel leaving and re-entering "
             f"the same waterbody)")
+    dropped = wflow[loop.values].assign(reason="closes a loop")
     wflow = wflow[~loop.values]
     rep.add(f"flows_to with waterbodies: {len(wflow):,} edges"
             f"{_tbl({f'{a} -> {b}': n for (a, b), n in wflow.groupby(['src_type', 'dst_type']).size().items()})}")
-    return r, mid, flows, w, through, wflow
+    return r, mid, flows, w, through, wflow, dropped
 
 
 # ----------------------------------------------------------------------------- sources
@@ -276,12 +278,15 @@ def snap_discharges(plants, outf, reaches, water, coast, snap_m, rep):
         else:
             dst.append(None), dtype.append(None), dist.append(np.nan)
     pts["dst"], pts["dst_type"], pts["distance_m"] = dst, dtype, np.round(dist, 1)
+    pts["from_lon"], pts["from_lat"] = lonlat(pts.geometry)
     ok = pts["dst"].notna()
     e = pts[ok].sort_values("distance_m").groupby(["npdes_id", "dst"], as_index=False).agg(
         dst_type=("dst_type", "first"), distance_m=("distance_m", "min"), via=("from", "first"),
-        outfalls=("outfall", lambda s: ",".join(sorted({x for x in s if x}))))
+        outfalls=("outfall", lambda s: ",".join(sorted({x for x in s if x}))),
+        from_lon=("from_lon", "first"), from_lat=("from_lat", "first"))
     edges = edge_frame("sewage:" + e["npdes_id"], e["dst"], "sewage", e["dst_type"],
-                       distance_m=e["distance_m"], via=e["via"], outfalls=e["outfalls"])
+                       distance_m=e["distance_m"], via=e["via"], outfalls=e["outfalls"],
+                       from_lon=e["from_lon"], from_lat=e["from_lat"])     # the discharge point used
     linked = set(e["npdes_id"])
     miss = plants[~plants["npdes_id"].isin(linked)]
     rep.add(f"discharges_to: {len(edges):,} edges; {len(linked):,} of {plants['npdes_id'].nunique():,} plants "
@@ -315,6 +320,7 @@ def main() -> int:
     out = args.out or Path(f"graph_{st}")
     (out / "nodes").mkdir(parents=True, exist_ok=True)
     (out / "edges").mkdir(parents=True, exist_ok=True)
+    (out / "review").mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     rep = Report()
 
@@ -325,7 +331,7 @@ def main() -> int:
 
     hu4s = study_huc4s(args.raw, st, args.huc4, rep)
     huc_nodes, huc_contains, huc_drains, h12 = build_hucs(args.raw, hu4s, rep)
-    r, mid, flows, w, through, wflow = build_water(args.raw, hu4s, args.include_swamps, rep)
+    r, mid, flows, w, through, wflow, dropped = build_water(args.raw, hu4s, args.include_swamps, rep)
     catch = load_catchments(args.raw, hu4s, set(r["NHDPlusID"]), rep)
 
     # off-network waterbodies drain to the reach of their catchment
@@ -424,6 +430,7 @@ def main() -> int:
         df.to_parquet(out / "nodes" / f"{t}.parquet", index=False)
     for t, df in edges.items():
         df.to_parquet(out / "edges" / f"{t}.parquet", index=False)
+    dropped.to_parquet(out / "review" / "dropped_flows_to.parquet", index=False)   # for checking on the map
     rep.add("nodes:" + _tbl({t: len(df) for t, df in nodes.items()}))
     rep.add("edges:" + _tbl({f"{t} ({', '.join(sorted({f'{a}->{b}' for a, b in zip(df['src_type'], df['dst_type'])}))})":
                              len(df) for t, df in edges.items()}))
