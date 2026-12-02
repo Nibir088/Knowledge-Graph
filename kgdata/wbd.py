@@ -1,4 +1,4 @@
-"""USGS Watershed Boundary Dataset (WBD): HUC8 / HUC10 / HUC12 polygons.
+"""USGS Watershed Boundary Dataset (WBD): HUC4 / HUC8 / HUC10 / HUC12 polygons (levels set in the config).
 
 Source: one File Geodatabase per HUC2 region on the National Map S3 bucket
     https://prd-tnm.s3.amazonaws.com/StagedProducts/Hydrography/WBD/HU2/GDB/WBD_<HU2>_HU2_GDB.zip
