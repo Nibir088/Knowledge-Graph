@@ -8,6 +8,9 @@
 Nodes (one table each in <out>/nodes/<type>.parquet; column `id` = "<type>:<key>")
   huc4, huc8, huc12   WBD hydrologic units (administration / area)
   reach               NHDPlus HR flowline: stream, river, canal, connector, artificial path, pipeline
+                      (point = midpoint of the line)
+  junction            where reaches meet (HY_Features nexus): confluence, split, join, or the end of
+                      the network (outlet / leaves the study area); point = the shared line end
   waterbody           NHD waterbody: lake/pond, reservoir, estuary (+ swamp/marsh with --include-swamps)
   cafo                Cal-FF animal facility (state CAFO list) present in --year
   sewage              sewage treatment plant (NPDES) present in --year (raw/sources/<ST>)
@@ -15,13 +18,14 @@ Nodes (one table each in <out>/nodes/<type>.parquet; column `id` = "<type>:<key>
 Edges (one table each in <out>/edges/<type>.parquet; columns src, dst, src_type, dst_type + attributes)
   discharges_to   sewage -> reach | waterbody: nearest water within --snap-m of each outfall
                   (ECHO outfall coordinates; the plant's own point when it has none)
-  flows_to        reach -> reach (NHDPlusFlow; split share f_e, Q, travel time);
+  flows_to        reach -> junction -> reach (NHDPlusFlow; split share f_e and Q on junction -> reach,
+                  travel time on reach -> junction);
                   reach -> waterbody (enters it), waterbody -> reach (leaves it), waterbody -> waterbody
   passes_through  reach -> waterbody: the flow path (artificial path) inside the waterbody
   drains_to       waterbody -> reach: a waterbody off the network drains to the reach of its catchment;
                   huc12 -> huc12: WBD "tohuc" (the next HUC12 downstream);
                   cafo -> reach (only with --cafo-drains-to): footprint share in each reach's catchment
-  contains        huc4 -> huc8 -> huc12 (code prefix); huc12 -> reach | waterbody | cafo | sewage
+  contains        huc4 -> huc8 -> huc12 (code prefix); huc12 -> reach | waterbody | cafo | sewage | junction
                   (the HUC12 that holds the reach midpoint / waterbody interior point / facility point)
   outlet          huc12 -> reach: the reach where the HUC12's water leaves it (lowest HydroSeq inside)
 
@@ -41,6 +45,7 @@ from pathlib import Path
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import shapely
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -177,6 +182,86 @@ def build_water(raw, hu4s, include_swamps, rep):
     rep.add(f"flows_to with waterbodies: {len(wflow):,} edges"
             f"{_tbl({f'{a} -> {b}': n for (a, b), n in wflow.groupby(['src_type', 'dst_type']).size().items()})}")
     return r, mid, flows, w, through, wflow, dropped
+
+
+# ----------------------------------------------------------------------------- junctions
+
+def build_junctions(r, flows, h12, rep):
+    """Junction nodes (HY_Features "nexus"): the points where reaches meet. Each NHDPlusFlow connection
+    u -> v becomes u -> junction -> v. The downstream end of u and the upstream end of v belong to the
+    same junction, and so does every other reach end connected to them (a confluence: several u, one v;
+    a split: one u, several v). A reach with no downstream reach ends at a terminal junction."""
+    import networkx as nx
+    rep.section("Junctions (where reaches meet)")
+    geom = r.set_index("id").geometry
+    start = shapely.get_point(shapely.get_geometry(geom.values, 0), 0)     # NHD lines run downstream
+    end = shapely.get_point(shapely.get_geometry(geom.values, -1), -1)
+    sx, sy = pd.Series(shapely.get_x(start), geom.index), pd.Series(shapely.get_y(start), geom.index)
+    ex, ey = pd.Series(shapely.get_x(end), geom.index), pd.Series(shapely.get_y(end), geom.index)
+
+    U = nx.Graph()
+    U.add_edges_from(zip("d|" + flows["src"], "s|" + flows["dst"]))
+    mem = []
+    for cc in nx.connected_components(U):
+        outs = sorted(k[2:] for k in cc if k[0] == "s")
+        jid = "junction:" + outs[0].split(":", 1)[1]                       # named after its first outflow reach
+        mem += [(jid, k[2:], "in" if k[0] == "d" else "out") for k in cc]
+    mem = pd.DataFrame(mem, columns=["jid", "reach", "side"])
+    # terminal junctions: in-network reaches with no downstream reach
+    rr = r.set_index("id")
+    last = rr.index[rr["in_network"] & ~rr.index.isin(set(flows["src"]))]
+    term = pd.DataFrame({"jid": "junction:end-" + last.str.split(":", n=1).str[1], "reach": last, "side": "in"})
+    mem = pd.concat([mem, term], ignore_index=True)
+    ins = mem["side"] == "in"
+    mem["x"] = np.where(ins, mem["reach"].map(ex), mem["reach"].map(sx))
+    mem["y"] = np.where(ins, mem["reach"].map(ey), mem["reach"].map(sy))
+    j = mem.groupby("jid").agg(x=("x", "median"), y=("y", "median"),
+                               n_in=("side", lambda s: int((s == "in").sum())),
+                               n_out=("side", lambda s: int((s == "out").sum())))
+    mem = mem.join(j[["x", "y"]], on="jid", rsuffix="_j")
+    mem["d"] = np.hypot(mem["x"] - mem["x_j"], mem["y"] - mem["y_j"])
+    j["spread_m"] = mem.groupby("jid")["d"].max().round(1)
+    j["kind"] = np.select(
+        [j.index.str.startswith("junction:end-"), (j["n_in"] > 1) & (j["n_out"] > 1), j["n_in"] > 1, j["n_out"] > 1],
+        ["end", "confluence and split", "confluence", "split"], "join")
+    tr = j.index.str.startswith("junction:end-")
+    endr = "reach:" + j.index[tr].str.replace("junction:end-", "", regex=False)
+    j.loc[tr, "kind"] = np.where(rr.loc[endr, "is_outlet"], "outlet (flow leaves the network)",
+                                 np.where(rr.loc[endr, "leaves_study_area"], "leaves the study area", "end"))
+    rep.add(f"{len(j):,} junctions:{_tbl(j['kind'].value_counts().to_dict())}")
+    rep.add("location: the shared end point of the reaches (median if they differ); reach ends more than 5 m "
+            f"from their junction point: {int((j['spread_m'] > 5).sum()):,} junctions (spread {_stats(j['spread_m'])} m)")
+
+    # HUC12 of each junction: point in polygon; a junction on a HUC12 line (outlets) takes the HUC12 of
+    # its first inflowing reach
+    pt = gpd.GeoSeries(gpd.points_from_xy(j["x"], j["y"]), crs=AREA_CRS)
+    j["huc12"] = in_huc12(pt, h12)
+    first_in = mem[mem["side"] == "in"].groupby("jid")["reach"].first()
+    miss = pd.isna(j["huc12"])
+    j.loc[miss, "huc12"] = first_in.reindex(j.index[miss]).map(rr["huc12"]).values
+    rep.add(f"huc12 of a junction: point in polygon; {int(miss.sum()):,} junctions on a HUC12 line take the HUC12 "
+            "of their first inflowing reach")
+
+    # edges reach -> junction -> reach
+    q = rr["q_m3s"].fillna(0).clip(lower=0)
+    e_in = mem[mem["side"] == "in"]
+    e_out = mem[mem["side"] == "out"].copy()
+    e_out["q"] = e_out["reach"].map(q)
+    n_out = e_out.groupby("jid")["reach"].transform("size")
+    tot = e_out.groupby("jid")["q"].transform("sum")
+    e_out["f_e"] = np.where(n_out == 1, 1.0, np.where(tot > 0, e_out["q"] / tot.replace(0, np.nan), 1.0 / n_out)).round(6)
+    e_out["f_method"] = np.where(n_out == 1, "single", np.where(tot > 0, "QAMA share", "equal split"))
+    q_in = e_in.assign(q=e_in["reach"].map(q)).groupby("jid")["q"].sum()
+    e_out["Q_w_m3s"] = e_out["jid"].map(q_in) * e_out["f_e"]
+    into = edge_frame(e_in["reach"], e_in["jid"], "reach", "junction", tau_e_s=e_in["reach"].map(rr["tau_s"]).values)
+    outof = edge_frame(e_out["jid"], e_out["reach"], "junction", "reach", f_e=e_out["f_e"],
+                       f_method=e_out["f_method"], Q_w_m3s=e_out["Q_w_m3s"])
+    rep.add(f"flows_to reach -> junction: {len(into):,}; junction -> reach: {len(outof):,} (replace the "
+            f"{len(flows):,} reach -> reach edges of NHDPlusFlow; f_e = QAMA share at splits)")
+    x, y = lonlat(pt)
+    nodes = pd.DataFrame({"id": j.index, "kind": j["kind"].values, "n_in": j["n_in"].values, "n_out": j["n_out"].values,
+                          "spread_m": j["spread_m"].values, "huc12": j["huc12"].values, "lon": x, "lat": y})
+    return nodes, concat([into, outof])
 
 
 # ----------------------------------------------------------------------------- sources
@@ -356,8 +441,10 @@ def main() -> int:
     cafo = cafo[pd.notna(cafo["huc12"])].reset_index(drop=True)
     plants = plants[pd.notna(plants["huc12"])].reset_index(drop=True)
     rep.add(f"sources inside the study HUC12s: {len(cafo):,} of {n_c:,} CAFOs, {len(plants):,} of {n_p:,} sewage plants")
+    junc, jflows = build_junctions(r, flows, h12, rep)
+    rep.section("Contains (huc12 -> everything inside), continued")
     contains = [huc_contains]
-    for t, g in (("reach", r), ("waterbody", w), ("cafo", cafo), ("sewage", plants)):
+    for t, g in (("reach", r), ("waterbody", w), ("cafo", cafo), ("sewage", plants), ("junction", junc)):
         k = pd.notna(g["huc12"])
         contains.append(edge_frame("huc12:" + g.loc[k, "huc12"].astype(str), g.loc[k, "id"], "huc12", t))
         rep.add(f"huc12 contains {t}: {int(k.sum()):,} of {len(g):,}"
@@ -410,6 +497,7 @@ def main() -> int:
             {**WATERBODY_FTYPES, **SWAMP_FTYPE}), "fcode": w["FCode"],
         "treatment_pond": w["FCode"].isin(TREATMENT_FCODES), "area_m2": (w["AreaSqKm"] * 1e6).round(0),
         "on_network": w["on_network"], "fdate": w.get("FDate"), "huc12": w["huc12"], "lon": x, "lat": y})
+    nodes["junction"] = junc
     cols = [c for c in ("source_id", "status", "detail", "n_buildings", "footprint_sq_m", "county", "huc12", "lat", "lon")
             if c in cafo]
     nodes["cafo"] = pd.DataFrame(cafo[["id"] + cols]).rename(columns={"detail": "animal_type"})
@@ -420,12 +508,16 @@ def main() -> int:
     nodes["sewage"]["linked_to_water"] = ~nodes["sewage"]["npdes_id"].isin(unlinked)
     edges = {
         "discharges_to": dis,
-        "flows_to": concat([flows, wflow]),
+        "flows_to": concat([jflows, wflow]),
         "passes_through": through,
         "drains_to": concat([wb_drains, huc_drains, cafo_drains]),
         "contains": contains,
         "outlet": outlet,
     }
+    import networkx as nx
+    G = nx.DiGraph()
+    G.add_edges_from(zip(edges["flows_to"]["src"], edges["flows_to"]["dst"]))
+    rep.add(f"flows_to (reaches, junctions, waterbodies) has no loop: {nx.is_directed_acyclic_graph(G)}")
     for t, df in nodes.items():
         df.to_parquet(out / "nodes" / f"{t}.parquet", index=False)
     for t, df in edges.items():

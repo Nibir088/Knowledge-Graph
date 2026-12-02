@@ -44,8 +44,9 @@ AREA_CRS = 5070
 ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 LABELS = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
 NODE = {"huc4": "#ffffff", "huc8": "#e5e7eb", "huc12": "#d1d5db", "reach": "#7dd3fc", "canal": "#bef264",
-        "waterbody": "#22d3ee", "cafo": "#fb923c", "sewage": "#3b82f6"}
-NODE_R = {"huc4": 10, "huc8": 8, "huc12": 6, "reach": 2.5, "canal": 2.5, "waterbody": 4, "cafo": 5, "sewage": 8}
+        "waterbody": "#22d3ee", "cafo": "#fb923c", "sewage": "#3b82f6",
+        "junction": "#ffffff"}
+NODE_R = {"huc4": 10, "huc8": 8, "huc12": 6, "reach": 2.5, "canal": 2.5, "waterbody": 4, "cafo": 5, "sewage": 8, "junction": 3}
 GIVEN = {"flows_to": "#7dd3fc", "passes_through": "#67e8f9", "huc_drains": "#e5e7eb", "huc_contains": "#9ca3af"}
 BUILT = {"discharges_to": "#facc15", "lake_in": "#22c55e", "lake_out": "#a855f7", "dropped": "#ef4444",
          "pond_drains": "#f472b6", "cafo_drains": "#f97316", "contains": "#fda4af", "outlet": "#e879f9",
@@ -91,11 +92,12 @@ def legend(m, detail):
     import folium
     rows = [("NODES (one point each)", None, ""),
             ("HUC4 / HUC8 / HUC12 (point inside the area)", NODE["huc12"], "dot"),
-            ("reach: stream / river (midpoint)", NODE["reach"], "dot"), ("reach: canal / ditch / pipeline", NODE["canal"], "dot"),
+            ("reach: stream / river (midpoint)", NODE["reach"], "dot"),
+            ("junction: where reaches meet (line end)", NODE["junction"], "dot"), ("reach: canal / ditch / pipeline", NODE["canal"], "dot"),
             ("waterbody (point inside)", NODE["waterbody"], "dot"), ("CAFO", NODE["cafo"], "dot"),
             ("sewage plant", NODE["sewage"], "dot"),
             ("GIVEN edges (from the data)", None, ""),
-            ("flows_to reach → reach", GIVEN["flows_to"], "line"), ("passes_through reach → lake", GIVEN["passes_through"], "line"),
+            ("flows_to reach → junction → reach", GIVEN["flows_to"], "line"), ("passes_through reach → lake", GIVEN["passes_through"], "line"),
             ("huc12 → huc12 (tohuc) · contains huc → huc", GIVEN["huc_drains"], "line"),
             ("BUILT edges (by a rule; click for details)", None, ""),
             ("discharges_to sewage → water", BUILT["discharges_to"], "dash"),
@@ -160,7 +162,8 @@ def main() -> int:
 
     det_reach = nodes["reach"][in_detail(nodes["reach"])]
     det_wb = nodes["waterbody"][in_detail(nodes["waterbody"])]
-    det_ids = set(det_reach["id"]) | set(det_wb["id"])
+    det_j = nodes["junction"][in_detail(nodes["junction"])] if "junction" in nodes else nodes["reach"].iloc[:0]
+    det_ids = set(det_reach["id"]) | set(det_wb["id"]) | set(det_j["id"])
 
     def node_layer(df, name, colour, radius, fields, show=True, ring=None):
         g = gpd.GeoDataFrame(df[fields], geometry=gpd.points_from_xy(P.loc[df["id"], "x"], P.loc[df["id"], "y"]),
@@ -219,6 +222,9 @@ def main() -> int:
     canal = det_reach["ftype"].isin(["CanalDitch", "Pipeline", "UndergroundConduit"])
     node_layer(det_reach[~canal], "node · reach: stream / river (detail)", NODE["reach"], NODE_R["reach"], rf)
     node_layer(det_reach[canal], "node · reach: canal / ditch / pipeline (detail)", NODE["canal"], NODE_R["canal"], rf)
+    if len(det_j):
+        node_layer(det_j, "node · junction (detail)", NODE["junction"], NODE_R["junction"],
+                   ["id", "kind", "n_in", "n_out", "huc12"])
     node_layer(det_wb, "node · waterbody (detail)", NODE["waterbody"], NODE_R["waterbody"],
                ["id", "ftype", "area_m2", "on_network", "treatment_pond", "huc12"])
     node_layer(nodes["cafo"], "node · CAFO", NODE["cafo"], NODE_R["cafo"],
@@ -228,8 +234,10 @@ def main() -> int:
 
     # ---- GIVEN edges
     fw = edges["flows_to"]
-    rr = fw[(fw["src_type"] == "reach") & (fw["dst_type"] == "reach") & fw["src"].isin(det_ids)]
-    edge_layer(rr, "flows_to reach → reach (detail)", GIVEN["flows_to"], ["src", "dst", "f_e", "Q_w_m3s"], True)
+    net = ["reach", "junction"]
+    rr = fw[fw["src_type"].isin(net) & fw["dst_type"].isin(net) & fw["src"].isin(det_ids)]
+    edge_layer(rr, "flows_to reach → junction → reach (detail)", GIVEN["flows_to"],
+               [c for c in ("src", "dst", "f_e", "f_method", "Q_w_m3s", "tau_e_s") if c in rr], True)
     pt = edges["passes_through"]
     edge_layer(pt[pt["src"].isin(det_ids)], "passes_through reach → lake (detail)", GIVEN["passes_through"],
                ["src", "dst"], True, show=False)
@@ -244,7 +252,7 @@ def main() -> int:
     d = edges["discharges_to"]
     edge_layer(d, "discharges_to sewage → reach / lake", BUILT["discharges_to"],
                ["src", "dst", "dst_type", "distance_m", "via", "outfalls"], False)
-    lake = fw[(fw["src_type"] != "reach") | (fw["dst_type"] != "reach")]
+    lake = fw[(fw["src_type"] == "waterbody") | (fw["dst_type"] == "waterbody")]
     lake = lake[lake["src"].isin(det_ids) | lake["dst"].isin(det_ids)]
     edge_layer(lake[lake["dst_type"] == "waterbody"], "flows_to reach → lake (detail)", BUILT["lake_in"],
                ["src", "dst"], False, show=False)

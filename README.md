@@ -134,7 +134,7 @@ For the Cape Fear basin (HUC4 0303) the build takes about 2.5 minutes and 5.5 GB
 ### Source graph (CAFOs, sewage plants, water, HUC areas)
 
 `scripts/build_source_graph.py` builds a smaller graph with only these nodes: `huc4`, `huc8`,
-`huc12`, `reach` (rivers, streams, canals), `waterbody` (lakes/ponds, reservoirs, estuaries),
+`huc12`, `reach` (rivers, streams, canals), `junction` (where reaches meet), `waterbody` (lakes/ponds, reservoirs, estuaries),
 `cafo` (state CAFO list) and `sewage` (sewage treatment plants), for one year of
 `raw/sources/<ST>/source_year.parquet` (run `scripts/build_sources.py` first). Needs WBD,
 NHDPlus HR for the HUC4s, ECHO and the state CAFO list.
@@ -148,10 +148,10 @@ python scripts/build_source_graph.py --raw /scratch/wyr6fx/knowledge-graph/raw -
 | Edge | From → to | Rule |
 |---|---|---|
 | `discharges_to` | sewage → reach / waterbody | nearest water within 500 m of each ECHO outfall (the plant point if it has none) |
-| `flows_to` | reach → reach; reach → waterbody; waterbody → reach; waterbody → waterbody | NHDPlusFlow; a waterbody is entered/left where its flow path starts/ends |
+| `flows_to` | reach → junction → reach; reach → waterbody; waterbody → reach; waterbody → waterbody | NHDPlusFlow (each connection u → v goes through the junction where u ends and v starts; f_e at splits = QAMA share); a waterbody is entered/left where its flow path starts/ends |
 | `passes_through` | reach → waterbody | the flow path inside the waterbody |
 | `drains_to` | waterbody → reach; huc12 → huc12; cafo → reach (`--cafo-drains-to`) | catchment of an off-network waterbody; WBD `tohuc`; Cal-FF footprint share per catchment |
-| `contains` | huc4 → huc8 → huc12; huc12 → reach / waterbody / cafo / sewage | code prefix; HUC12 holding the reach midpoint or the point |
+| `contains` | huc4 → huc8 → huc12; huc12 → reach / waterbody / junction / cafo / sewage | code prefix; HUC12 holding the reach midpoint or the point |
 | `outlet` | huc12 → reach | reach where the HUC12's water leaves (lowest HydroSeq inside) |
 
 Checks in `graph_report.md`: `flows_to` is acyclic (lake shortcut edges that would close a
@@ -160,7 +160,7 @@ packed DMS in NC; the format is chosen per state. San Joaquin (HUC4 1804, 2018 t
 reaches, 20,955 waterbodies, 919 CAFOs, 26 sewage plants (25 linked to water), 28 s.
 
 Check it on satellite imagery (`<graph>/graph_map.html`), drawn as a graph: every node is one
-point (reach = midpoint of its flowline, waterbody/HUC = a point inside, CAFO/plant = its point) and
+point (reach = midpoint of its flowline, junction = the shared end point of the lines that meet there, waterbody/HUC = a point inside, CAFO/plant = its point) and
 every edge a straight arrow between two node points. GIVEN edges are taken from the data as
 published (thin); BUILT edges were constructed by a rule (dashed, bright; click for the rule's
 inputs). Every edge type is its own layer; the NHD shapes are background layers, off by default. `--detail-huc8` picks the watersheds
