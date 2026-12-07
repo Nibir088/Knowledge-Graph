@@ -189,6 +189,53 @@ $NEO4J_HOME/bin/cypher-shell -f graph_NC_0303/neo4j/schema.cypher  # id constrai
 reach, the downstream path from a plant, water near a point. Tested with Neo4j Community 2026.10
 on NC 0303: 177,206 nodes and 380,389 relationships imported in 5 s.
 
+### Utah hydrology graph (rivers, diversions, wells, aquifers, fields)
+
+`scripts/build_utah_graph.py` builds a hydrology graph for Utah. Every node is a point; the river is
+a chain of points (junction, waterbody, diversion) and each river edge is one NHD reach between two of them.
+
+| Node | Source |
+|---|---|
+| `huc4`, `huc8`, `huc12` | WBD |
+| `junction` | NHDPlus HR line ends (source, confluence, split, join, outlet) |
+| `waterbody` | NHD: lake/pond, reservoir, treatment pond, marsh, playa |
+| `diversion`, `well`, `spring` | Utah points of diversion (TYPE Surface / Underground / Spring), rows at one place merged |
+| `water_right` | Utah water rights with a kept point of diversion (type, priority, cfs, acre-ft, uses) |
+| `aquifer` | UGS aquifer areas |
+| `field` | WRLU 2025, land use Agricultural (crop, irrigation method, status, acres) |
+
+| Edge | From → to | Rule |
+|---|---|---|
+| `flows_to` | junction / waterbody / diversion → same | given: NHDPlusFlow; built: lakes merged into one node, reach cut where a diversion (≤ 100 m) sits on it |
+| `diverts_for` | diversion / well / spring → water_right | given: points of diversion |
+| `irrigates` | water_right → field | built: field ≥ 50 % inside place-of-use polygons and the right covers ≥ 10 % of it |
+| `pumps_from`, `fed_by` | well → aquifer, spring → aquifer | built: point inside the aquifer area |
+| `overlies` | field → aquifer | built: ≥ 50 % of the field over the aquifer |
+| `drains_to` | field / off-river waterbody → junction; huc12 → huc12 | built: end of the reach of its NHD catchment; given: WBD `tohuc` |
+| `contains` | huc4 → huc8 → huc12 → every node | given: code; built: point in polygon |
+
+Points of diversion are kept when the right is approved or perfected (`SUMMARY_ST` A or P);
+monitoring wells are dropped.
+
+```bash
+R=/scratch/wyr6fx/knowledge-graph/raw
+python scripts/download_utah.py --out $R/utah                                   # state layers (~15 min)
+python scripts/build_utah_graph.py --raw $R --list-huc4                          # Utah HUC4s (needs WBD 14-17)
+python scripts/download_nhdplus_hr.py --huc4 <those HUC4s> --out $R/nhdplus_hr --delete-zip --delete-gdb
+python scripts/build_utah_graph.py --raw $R --out graph_UT
+python scripts/build_utah_graph.py --raw $R --huc4 1602 \
+    --huc8 16020201 16020202 16020203 16020204 --out graph_UT_utahlake              # pilot
+python scripts/map_utah_graph.py --graph graph_UT_utahlake --raw $R --huc 160202010302
+python scripts/export_neo4j.py --graph graph_UT_utahlake
+```
+
+Pilot (Utah Lake, Spanish Fork, Provo, Jordan; 115 HUC12s, 43 s): 16,847 fields, 21,500 water
+rights, 3,127 diversions, 15,790 wells, 528 springs, 2,957 waterbodies, 10,873 junctions, 13
+aquifers; `flows_to` has no loop. 4,631 fields (31 % of the actively irrigated ones) link to a source: 5,520
+of 13,523 place-of-use polygons carry no water right number, and company-share water is often not
+mapped to fields. Most ponds off the river lie in NHDPlus sink catchments (no surface outlet), so
+they have no `drains_to`.
+
 ### Map of the discharges dataset
 
 ```bash

@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 LABELS = {"huc4": "HUC4", "huc8": "HUC8", "huc10": "HUC10", "huc12": "HUC12", "cafo": "CAFO",
-          "sewage": "SewagePlant", "waterbody": "Waterbody", "reach": "Reach", "junction": "Junction"}
+          "sewage": "SewagePlant", "water_right": "WaterRight", "waterbody": "Waterbody", "reach": "Reach", "junction": "Junction"}
 ARRAY_DELIM = ";"
 
 
@@ -119,7 +119,7 @@ def main() -> int:
     schema = [f"CREATE CONSTRAINT {l.lower()}_id IF NOT EXISTS FOR (n:{l}) REQUIRE n.id IS UNIQUE;" for l in labels]
     schema += [f"CREATE POINT INDEX {l.lower()}_location IF NOT EXISTS FOR (n:{l}) ON (n.location);" for l in labels]
     (out / "schema.cypher").write_text("\n".join(schema) + "\n")
-    (out / "queries.cypher").write_text(QUERIES)
+    (out / "queries.cypher").write_text(QUERIES_UTAH if "Field" in labels else QUERIES)
     (out / "export_report.txt").write_text("\n".join(report) + "\n")
     print("\n".join(report))
     print(f"wrote {out}")
@@ -153,6 +153,41 @@ ORDER BY metres LIMIT 20;
 
 // 5. Which edges were built by a rule (not given by a dataset)
 MATCH ()-[e:DISCHARGES_TO]->() RETURN e.via AS rule, count(*) AS n ORDER BY n DESC;
+"""
+
+QUERIES_UTAH = """// Example queries for the Utah hydrology graph. Set parameters in Neo4j Browser, e.g.
+// :param field => 'field:2025-12345'
+
+// 1. Where a field's water comes from: its water rights, their points of diversion, and the aquifer of
+//    a well or spring
+MATCH (src)-[:DIVERTS_FOR]->(wr:WaterRight)-[:IRRIGATES]->(f:Field {id: $field})
+OPTIONAL MATCH (src)-[:PUMPS_FROM|FED_BY]->(a:Aquifer)
+RETURN wr.wrnum AS water_right, wr.priority AS priority, labels(src)[0] AS source, src.id AS id, a.name AS aquifer
+ORDER BY priority;
+
+// 2. Lakes and reservoirs upstream of a diversion (follows the river)
+MATCH (d:Diversion {id: $diversion})
+MATCH (w:Waterbody)-[:FLOWS_TO*1..300]->(d)
+RETURN DISTINCT w.id AS waterbody, w.kind AS kind, w.area_km2 AS area_km2 ORDER BY area_km2 DESC;
+
+// 3. Fields watered only by wells in a HUC8, by crop
+MATCH (:HUC8 {code: $huc8})-[:CONTAINS]->(:HUC12)-[:CONTAINS]->(f:Field)
+WHERE EXISTS { (:Well)-[:DIVERTS_FOR]->(:WaterRight)-[:IRRIGATES]->(f) }
+  AND NOT EXISTS { (:Diversion)-[:DIVERTS_FOR]->(:WaterRight)-[:IRRIGATES]->(f) }
+RETURN f.crop AS crop, count(*) AS fields, round(sum(f.acres)) AS acres ORDER BY acres DESC;
+
+// 4. Fields over an aquifer, by irrigation method
+MATCH (f:Field)-[:OVERLIES]->(:Aquifer {name: $aquifer})
+RETURN f.irrigation_method AS method, count(*) AS fields, round(sum(f.acres)) AS acres ORDER BY acres DESC;
+
+// 5. How each field gets water: river only, groundwater only, or both
+MATCH (f:Field)
+OPTIONAL MATCH (s)-[:DIVERTS_FOR]->(:WaterRight)-[:IRRIGATES]->(f)
+WITH f, collect(DISTINCT labels(s)[0]) AS kinds
+RETURN CASE WHEN size(kinds) = 0 THEN 'no source linked'
+            WHEN 'Diversion' IN kinds AND ('Well' IN kinds OR 'Spring' IN kinds) THEN 'river + groundwater'
+            WHEN 'Diversion' IN kinds THEN 'river only' ELSE 'groundwater only' END AS supply,
+       count(*) AS fields, round(sum(f.acres)) AS acres ORDER BY fields DESC;
 """
 
 if __name__ == "__main__":
