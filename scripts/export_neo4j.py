@@ -1,0 +1,159 @@
+"""Write a graph folder (nodes/*.parquet, edges/*.parquet) as Neo4j bulk-import files.
+
+    python scripts/export_neo4j.py --graph graph_NC_0303
+
+writes <graph>/neo4j/:
+  nodes/<type>.csv.gz      one file per node type; label = type (reach -> Reach, huc12 -> HUC12, ...)
+  rels/<relation>.csv.gz   one file per edge table; relationship type = RELATION (flows_to -> FLOWS_TO)
+  import.sh                runs `neo4j-admin database import full` (database must be stopped)
+  schema.cypher            unique id constraints and point indexes, run once after the first start
+  queries.cypher           example queries
+
+Every node keeps its `id` (e.g. "reach:55000300012345") and gets `location` (a WGS-84 point from
+lon/lat) next to lon and lat. Edges keep every attribute of the edge table except src_type/dst_type
+(those are the node labels). List values become Neo4j arrays (delimiter ';'). Edges whose start or end
+node is not in the node tables are dropped and counted in the report.
+"""
+from __future__ import annotations
+
+import argparse
+import shlex
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+LABELS = {"huc4": "HUC4", "huc8": "HUC8", "huc10": "HUC10", "huc12": "HUC12", "cafo": "CAFO",
+          "sewage": "SewagePlant", "waterbody": "Waterbody", "reach": "Reach", "junction": "Junction"}
+ARRAY_DELIM = ";"
+
+
+def label(stem: str) -> str:
+    return LABELS.get(stem, "".join(w.capitalize() for w in stem.split("_")))
+
+
+def neo4j_columns(df: pd.DataFrame, id_col: str | None = None) -> tuple[pd.DataFrame, list[str]]:
+    """Convert a table to strings for CSV and build the typed header (name:type)."""
+    out, head = pd.DataFrame(index=df.index), []
+    for c in df.columns:
+        s = df[c]
+        if c == id_col:
+            out[c], t = s.astype(str), "ID"
+        elif pd.api.types.is_bool_dtype(s):
+            out[c], t = s.map({True: "true", False: "false"}), "boolean"
+        elif pd.api.types.is_integer_dtype(s):
+            out[c], t = s.astype("Int64").astype(str).replace("<NA>", ""), "long"
+        elif pd.api.types.is_float_dtype(s):
+            out[c], t = s.map(lambda v: "" if pd.isna(v) else repr(float(v))), "double"
+        elif pd.api.types.is_datetime64_any_dtype(s):
+            out[c], t = s.dt.strftime("%Y-%m-%dT%H:%M:%S").fillna(""), "string"
+        else:
+            nn = s.dropna()
+            is_list = len(nn) and isinstance(nn.iloc[0], (list, tuple, np.ndarray))
+            if is_list:
+                out[c] = s.map(lambda v: ARRAY_DELIM.join(str(x) for x in v) if isinstance(v, (list, tuple, np.ndarray)) else "")
+                t = "string[]"
+            else:
+                bools = set(nn.unique()) <= {True, False} and len(nn) > 0
+                if bools:
+                    out[c], t = s.map({True: "true", False: "false"}).fillna(""), "boolean"
+                else:
+                    out[c] = s.map(lambda v: "" if v is None or (isinstance(v, float) and np.isnan(v)) else str(v))
+                    out[c] = out[c].str.replace(r"[\r\n]+", " ", regex=True)
+                    t = "string"
+        head.append(f"{c}:{t}" if t != "ID" else f"{c}:ID")
+    return out, head
+
+
+def write_csv(df: pd.DataFrame, head: list[str], path: Path) -> None:
+    df = df.copy()
+    df.columns = head
+    df.to_csv(path, index=False, compression="gzip")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--graph", type=Path, required=True, help="graph folder with nodes/ and edges/")
+    ap.add_argument("--out", type=Path, help="output folder (default <graph>/neo4j)")
+    args = ap.parse_args()
+    out = args.out or args.graph / "neo4j"
+    (out / "nodes").mkdir(parents=True, exist_ok=True)
+    (out / "rels").mkdir(parents=True, exist_ok=True)
+
+    ids, node_args, labels, report = set(), [], [], []
+    for f in sorted((args.graph / "nodes").glob("*.parquet")):
+        df = pd.read_parquet(f)
+        df = df.drop(columns=[c for c in ("geometry",) if c in df])
+        df = df[~df["id"].duplicated()]
+        lab = label(f.stem)
+        conv, head = neo4j_columns(df, id_col="id")
+        if {"lon", "lat"} <= set(df.columns):
+            ok = df["lon"].notna() & df["lat"].notna()
+            conv["location"] = np.where(ok, "{longitude:" + df["lon"].astype(str) + ",latitude:" + df["lat"].astype(str) + "}", "")
+            head.append("location:point{crs:WGS-84}")
+        write_csv(conv, head, out / "nodes" / f"{f.stem}.csv.gz")
+        ids |= set(df["id"])
+        node_args.append(f"--nodes={lab}=nodes/{f.stem}.csv.gz")
+        labels.append(lab)
+        report.append(f"node  {lab:<12} {len(df):>10,}")
+
+    rel_args = []
+    for f in sorted((args.graph / "edges").glob("*.parquet")):
+        df = pd.read_parquet(f)
+        n0 = len(df)
+        df = df[df["src"].isin(ids) & df["dst"].isin(ids)]
+        df = df.drop(columns=[c for c in ("src_type", "dst_type", "geometry") if c in df])
+        df = df[["src", "dst"] + [c for c in df.columns if c not in ("src", "dst")]]
+        conv, head = neo4j_columns(df)
+        head[0], head[1] = ":START_ID", ":END_ID"
+        write_csv(conv, head, out / "rels" / f"{f.stem}.csv.gz")
+        rel_args.append(f"--relationships={f.stem.upper()}=rels/{f.stem}.csv.gz")
+        report.append(f"rel   {f.stem.upper():<12} {len(df):>10,}" + (f"  ({n0 - len(df):,} dropped: end node not in the graph)" if n0 > len(df) else ""))
+
+    cmd = ["\"$NEO4J_HOME/bin/neo4j-admin\" database import full \"${1:-neo4j}\"", "--overwrite-destination",
+           f"--array-delimiter={shlex.quote(ARRAY_DELIM)}", "--ignore-empty-strings=true"] + node_args + rel_args
+    (out / "import.sh").write_text(
+        "#!/usr/bin/env bash\n# Bulk import into a STOPPED Neo4j. Usage: NEO4J_HOME=/path/to/neo4j bash import.sh [database]\n"
+        "# Neo4j Community has one user database, \"neo4j\"; the import replaces it.\n"
+        "set -euo pipefail\ncd \"$(dirname \"$0\")\"\n" + " \\\n  ".join(cmd) + "\n")
+    schema = [f"CREATE CONSTRAINT {l.lower()}_id IF NOT EXISTS FOR (n:{l}) REQUIRE n.id IS UNIQUE;" for l in labels]
+    schema += [f"CREATE POINT INDEX {l.lower()}_location IF NOT EXISTS FOR (n:{l}) ON (n.location);" for l in labels]
+    (out / "schema.cypher").write_text("\n".join(schema) + "\n")
+    (out / "queries.cypher").write_text(QUERIES)
+    (out / "export_report.txt").write_text("\n".join(report) + "\n")
+    print("\n".join(report))
+    print(f"wrote {out}")
+    return 0
+
+
+QUERIES = """// Example queries. Parameters: set them in Neo4j Browser with :param, e.g. :param huc8 => '03030006'
+
+// 1. What is in a HUC8: node counts by label
+MATCH (:HUC8 {code: $huc8})-[:CONTAINS]->(:HUC12)-[:CONTAINS]->(n)
+RETURN labels(n)[0] AS type, count(*) AS n ORDER BY n DESC;
+
+// 2. Sewage plants and CAFOs upstream of a reach (follows flows_to through junctions and lakes)
+MATCH (r:Reach {id: $reach})
+MATCH (s)-[:DISCHARGES_TO|DRAINS_TO]->()-[:FLOWS_TO*0..400]->(r)
+WHERE s:SewagePlant OR s:CAFO
+RETURN DISTINCT labels(s)[0] AS type, s.id AS id;
+
+// 3. Downstream path from a sewage plant to the end of the network
+MATCH (s:SewagePlant {id: $plant})-[:DISCHARGES_TO]->(w)
+MATCH p = (w)-[:FLOWS_TO*1..400]->(end:Junction)
+WHERE NOT (end)-[:FLOWS_TO]->()
+RETURN p LIMIT 1;
+
+// 4. Water within 2 km of a point
+MATCH (n) WHERE (n:Reach OR n:Waterbody)
+  AND point.distance(n.location, point({longitude: $lon, latitude: $lat})) < 2000
+RETURN labels(n)[0] AS type, n.id AS id,
+       round(point.distance(n.location, point({longitude: $lon, latitude: $lat}))) AS metres
+ORDER BY metres LIMIT 20;
+
+// 5. Which edges were built by a rule (not given by a dataset)
+MATCH ()-[e:DISCHARGES_TO]->() RETURN e.via AS rule, count(*) AS n ORDER BY n DESC;
+"""
+
+if __name__ == "__main__":
+    raise SystemExit(main())

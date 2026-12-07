@@ -171,6 +171,24 @@ python scripts/map_source_graph.py --graph graph_CA_1804 --raw /scratch/wyr6fx/k
     --detail-huc8 18040003 18040001
 ```
 
+#### Load into Neo4j
+
+`scripts/export_neo4j.py` writes the graph folder as Neo4j bulk-import files (`<graph>/neo4j/`):
+one CSV per node type (label `Reach`, `Junction`, `Waterbody`, `HUC12`, `CAFO`, `SewagePlant`, ...)
+and one per edge table (type `FLOWS_TO`, `DISCHARGES_TO`, `CONTAINS`, ...). Every node keeps its
+`id` and gets a WGS-84 point `location`. Neo4j must be stopped during the import.
+
+```bash
+python scripts/export_neo4j.py --graph graph_NC_0303
+NEO4J_HOME=/path/to/neo4j bash graph_NC_0303/neo4j/import.sh      # replaces database "neo4j"
+$NEO4J_HOME/bin/neo4j start
+$NEO4J_HOME/bin/cypher-shell -f graph_NC_0303/neo4j/schema.cypher  # id constraints, point indexes
+```
+
+`queries.cypher` has examples: what a HUC8 contains, CAFOs and sewage plants upstream of a
+reach, the downstream path from a plant, water near a point. Tested with Neo4j Community 2026.10
+on NC 0303: 177,206 nodes and 380,389 relationships imported in 5 s.
+
 ### Map of the discharges dataset
 
 ```bash
