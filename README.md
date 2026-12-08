@@ -227,6 +227,7 @@ python scripts/build_utah_graph.py --raw $R --huc4 1602 \
     --huc8 16020201 16020202 16020203 16020204 --out graph_UT_utahlake              # pilot
 python scripts/map_utah_graph.py --graph graph_UT_utahlake --raw $R --huc 160202010302
 python scripts/export_neo4j.py --graph graph_UT_utahlake
+python scripts/map_utah_nodes.py --raw $R --huc12 160202020503                   # raw node layers only, toggleable
 ```
 
 Pilot (Utah Lake, Spanish Fork, Provo, Jordan; 115 HUC12s, 43 s): 16,847 fields, 21,500 water
