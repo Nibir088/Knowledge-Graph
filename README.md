@@ -237,6 +237,41 @@ of 13,523 place-of-use polygons carry no water right number, and company-share w
 mapped to fields. Most ponds off the river lie in NHDPlus sink catchments (no surface outlet), so
 they have no `drains_to`.
 
+### Utah simple graph (raw records as nodes; for pattern analysis)
+
+`scripts/build_utah_simple.py` builds the simplest version: every node is one raw record with all its
+raw attributes, and every edge is either given by an ID in the data or made by one geometric rule.
+
+| Node | Source | id |
+|---|---|---|
+| `HUC8`, `HUC12` | WBD | `huc8:<code>`, `huc12:<code>` |
+| `Catchment` | NHDPlusCatchment | `catchment:<NHDPlusID>` |
+| `Flowline` | NHDFlowline (+ VAA, EROMMA by the same id) | `flowline:<NHDPlusID>` |
+| `Waterbody` | NHDWaterbody | `waterbody:<Permanent_Identifier>` |
+| `Field` | WRLU 2025 (all raw columns: CropGroup, Description, IRR_Method, LU_Group, Acres, ...) | `field:<OBJECTID>` |
+| `DiversionPoint` | Points of Diversion with irrigation use (all raw columns) | `diversion_point:<OBJECTID>` |
+
+| Edge | Given / built | Rule |
+|---|---|---|
+| HUC8 `contains` HUC12 | given | huc12 starts with huc8 |
+| HUC12 `contains` Catchment | built | HUC12 with the largest share of the catchment area (`share`) |
+| Catchment `contains` Field / Waterbody | built | catchment with the largest share of the polygon's area (`share`) |
+| Catchment `contains` DiversionPoint | built | point inside the catchment |
+| Field `adjacent_to` Field | built | polygons share part of their boundary (`shared_m`) |
+| Catchment `drains_to` Flowline | given | same NHDPlusID |
+| Flowline `flows_to` Flowline | given | NHDPlusFlow |
+| Flowline `passes_through` Waterbody | given | WBArea_Permanent_Identifier |
+
+```bash
+python scripts/build_utah_simple.py --raw $R --huc 16020201 16020202 16020203 16020204 --out graph_UT_simple
+python scripts/map_utah_simple.py --graph graph_UT_simple --huc12 160202020503   # nodes + edges, each a layer
+python scripts/export_neo4j.py --graph graph_UT_simple                             # queries.cypher: pattern queries
+```
+
+Pilot (4 HUC8s, 115 HUC12s, 2.5 min, 3.3 GB peak): 28,072 fields, 48,606 diversion points, 14,607
+catchments, 13,372 flowlines, 3,063 waterbodies; 52,353 field neighbour pairs. Neo4j import: 107,839
+nodes, 174,685 relationships; all 7 example queries run in < 3 s.
+
 ### Map of the discharges dataset
 
 ```bash
