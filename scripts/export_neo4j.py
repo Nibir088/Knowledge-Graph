@@ -119,7 +119,8 @@ def main() -> int:
     schema = [f"CREATE CONSTRAINT {l.lower()}_id IF NOT EXISTS FOR (n:{l}) REQUIRE n.id IS UNIQUE;" for l in labels]
     schema += [f"CREATE POINT INDEX {l.lower()}_location IF NOT EXISTS FOR (n:{l}) ON (n.location);" for l in labels]
     (out / "schema.cypher").write_text("\n".join(schema) + "\n")
-    (out / "queries.cypher").write_text(QUERIES_UTAH if "Field" in labels else QUERIES)
+    (out / "queries.cypher").write_text(QUERIES_UTAH_SIMPLE if "Catchment" in labels else
+                                        QUERIES_UTAH if "Field" in labels else QUERIES)
     (out / "export_report.txt").write_text("\n".join(report) + "\n")
     print("\n".join(report))
     print(f"wrote {out}")
@@ -188,6 +189,54 @@ RETURN CASE WHEN size(kinds) = 0 THEN 'no source linked'
             WHEN 'Diversion' IN kinds AND ('Well' IN kinds OR 'Spring' IN kinds) THEN 'river + groundwater'
             WHEN 'Diversion' IN kinds THEN 'river only' ELSE 'groundwater only' END AS supply,
        count(*) AS fields, round(sum(f.acres)) AS acres ORDER BY fields DESC;
+"""
+
+QUERIES_UTAH_SIMPLE = """// Pattern queries for the simple Utah graph (scripts/build_utah_simple.py).
+// Field properties are the raw WRLU columns: CropGroup, Description, IRR_Method, LU_Group, Acres, Landuse ...
+// Parameters, e.g. :param huc12 => '160202020503'   :param waterbody => 'waterbody:<Permanent_Identifier>'
+
+// 1. Crop mix of a HUC12 (acres by crop group)
+MATCH (:HUC12 {huc12: $huc12})-[:CONTAINS]->(:Catchment)-[:CONTAINS]->(f:Field)
+WHERE f.Landuse = 'Agricultural'
+RETURN f.CropGroup AS crop, count(*) AS fields, round(sum(f.Acres)) AS acres ORDER BY acres DESC;
+
+// 2. Do neighbours grow the same crop? (pairs of adjacent agricultural fields)
+MATCH (a:Field)-[:ADJACENT_TO]-(b:Field)
+WHERE a.Landuse = 'Agricultural' AND b.Landuse = 'Agricultural' AND a.id < b.id
+RETURN a.CropGroup = b.CropGroup AS same_crop, count(*) AS pairs;
+
+// 3. Irrigation method vs the kind of water points in the same catchment
+MATCH (c:Catchment)-[:CONTAINS]->(f:Field {LU_Group: 'Active IR'})
+WITH c, f, COUNT { (c)-[:CONTAINS]->(:DiversionPoint {TYPE: 'Underground'}) } AS wells,
+     COUNT { (c)-[:CONTAINS]->(:DiversionPoint {TYPE: 'Surface'}) } AS surface
+RETURN CASE WHEN wells > 0 AND surface = 0 THEN 'wells only' WHEN surface > 0 AND wells = 0 THEN 'surface only'
+            WHEN wells > 0 THEN 'both' ELSE 'none' END AS points_in_catchment,
+       f.IRR_Method AS method, count(*) AS fields, round(sum(f.Acres)) AS acres
+ORDER BY points_in_catchment, acres DESC;
+
+// 4. Farmland that drains into a lake or reservoir (all upstream catchments)
+MATCH (w:Waterbody {id: $waterbody})<-[:PASSES_THROUGH]-(inlake:Flowline)
+MATCH (c:Catchment)-[:DRAINS_TO]->(:Flowline)-[:FLOWS_TO*0..1000]->(inlake)
+WITH DISTINCT c
+MATCH (c)-[:CONTAINS]->(f:Field) WHERE f.Landuse = 'Agricultural'
+RETURN f.CropGroup AS crop, round(sum(f.Acres)) AS acres ORDER BY acres DESC;
+
+// 5. Idle / fallow fields whose neighbours are all actively irrigated
+MATCH (f:Field {LU_Group: 'Idle/Fallow'})
+WITH f, COUNT { (f)-[:ADJACENT_TO]-(:Field) } AS n, COUNT { (f)-[:ADJACENT_TO]-(:Field {LU_Group: 'Active IR'}) } AS active
+WHERE n > 0 AND n = active
+RETURN count(f) AS fallow_islands, round(sum(f.Acres)) AS acres;
+
+// 6. Catchments with no stream (closed basins): fields and wells inside
+MATCH (c:Catchment) WHERE NOT (c)-[:DRAINS_TO]->()
+RETURN count(c) AS catchments,
+       sum(COUNT { (c)-[:CONTAINS]->(:Field {Landuse: 'Agricultural'}) }) AS ag_fields,
+       sum(COUNT { (c)-[:CONTAINS]->(:DiversionPoint {TYPE: 'Underground'}) }) AS well_rows;
+
+// 7. Downstream path from a field to the end of the river network
+MATCH (f:Field {id: $field})<-[:CONTAINS]-(:Catchment)-[:DRAINS_TO]->(start:Flowline)
+MATCH p = (start)-[:FLOWS_TO*0..1000]->(last:Flowline) WHERE NOT (last)-[:FLOWS_TO]->()
+RETURN p LIMIT 1;
 """
 
 if __name__ == "__main__":
