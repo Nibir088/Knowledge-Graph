@@ -248,7 +248,7 @@ raw attributes, and every edge is either given by an ID in the data or made by o
 | `Catchment` | NHDPlusCatchment | `catchment:<NHDPlusID>` |
 | `Flowline` | NHDFlowline (+ VAA, EROMMA by the same id) | `flowline:<NHDPlusID>` |
 | `Waterbody` | NHDWaterbody | `waterbody:<Permanent_Identifier>` |
-| `Field` | WRLU 2025 (all raw columns: CropGroup, Description, IRR_Method, LU_Group, Acres, ...) | `field:<OBJECTID>` |
+| `Field` | WRLU, one node per polygon per survey year (all raw columns: CropGroup, Description, IRR_Method, LU_Group, Acres, ...; `year`) | `field:<year>:<OBJECTID>` |
 | `DiversionPoint` | Points of Diversion with irrigation use (all raw columns) | `diversion_point:<OBJECTID>` |
 
 | Edge | Given / built | Rule |
@@ -257,16 +257,36 @@ raw attributes, and every edge is either given by an ID in the data or made by o
 | HUC12 `contains` Catchment | built | HUC12 with the largest share of the catchment area (`share`) |
 | Catchment `contains` Field / Waterbody | built | catchment with the largest share of the polygon's area (`share`) |
 | Catchment `contains` DiversionPoint | built | point inside the catchment |
-| Field `adjacent_to` Field | built | polygons share part of their boundary (`shared_m`) |
+| Field `adjacent_to` Field | built | same year; polygons share part of their boundary (`shared_m`) |
+| Field `previous_year` Field | built | the field of the next earlier year holding the largest share of this field's area (`iou`, `share_new`, `share_old`, `same_shape`) |
 | Catchment `drains_to` Flowline | given | same NHDPlusID |
 | Flowline `flows_to` Flowline | given | NHDPlusFlow |
 | Flowline `passes_through` Waterbody | given | WBArea_Permanent_Identifier |
 
 ```bash
+R=/scratch/wyr6fx/knowledge-graph/raw
+# pilot (4 HUC8s around Utah Lake)
 python scripts/build_utah_simple.py --raw $R --huc 16020201 16020202 16020203 16020204 --out graph_UT_simple
-python scripts/map_utah_simple.py --graph graph_UT_simple --huc12 160202020503   # nodes + edges, each a layer
-python scripts/export_neo4j.py --graph graph_UT_simple                             # queries.cypher: pattern queries
+python scripts/map_utah_simple.py --graph graph_UT_simple --huc12 160202020503 [--year 2024]
+python scripts/export_neo4j.py --graph graph_UT_simple                             # queries.cypher: pattern + temporal queries
 ```
+
+Whole state (every HUC12 whose WBD `states` lists UT):
+
+```bash
+R=/scratch/wyr6fx/knowledge-graph/raw
+python scripts/download_sources.py --only wbd                                       # WBD (skip if $R/wbd/14..17 exist)
+python scripts/download_utah.py --out $R/utah                                       # 2025 + water layers, statewide
+python scripts/download_utah.py --out $R/utah --layers wrlu_2024 wrlu_2023 wrlu_2022 wrlu_2021
+python scripts/build_utah_simple.py --raw $R --state UT --list-huc4                 # HUC4s to download
+python scripts/download_nhdplus_hr.py --huc4 <those HUC4s> --out $R/nhdplus_hr --delete-zip --delete-gdb
+python scripts/build_utah_simple.py --raw $R --state UT --out graph_UT_state        # all WRLU years found
+python scripts/export_neo4j.py --graph graph_UT_state
+```
+
+`--years 2025 2024` limits the WRLU years. Fields are one node per polygon per year
+(`field:<year>:<OBJECTID>`); `previous_year` links each field to the field of the next earlier year
+at the same place (largest share of its area), with `iou`, `share_new`, `share_old`, `same_shape`.
 
 Pilot (4 HUC8s, 115 HUC12s, 2.5 min, 3.3 GB peak): 28,072 fields, 48,606 diversion points, 14,607
 catchments, 13,372 flowlines, 3,063 waterbodies; 52,353 field neighbour pairs. Neo4j import: 107,839

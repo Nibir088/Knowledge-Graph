@@ -2,10 +2,11 @@
 """Simple Utah hydrology knowledge graph: nodes are raw records, edges are given IDs or one geometric rule.
 
     python scripts/build_utah_simple.py --raw <raw> --huc 16020202 16020203 --out graph_UT_simple
+    python scripts/build_utah_simple.py --raw <raw> --state UT --out graph_UT_state      # whole state
 
 <raw> holds utah/ (download_utah.py), nhdplus_hr/<huc4>/ (download_nhdplus_hr.py) and wbd/<hu2>/.
 --huc takes HUC code prefixes (4, 6, 8, 10 or 12 digits); the study area is every HUC12 that starts
-with one of them.
+with one of them. --state UT takes every HUC12 whose WBD `states` column lists UT (both: the intersection).
 
 NODES (one node per raw row; every raw attribute is kept unchanged)
   HUC8            WBD WBDHU8                    id huc8:<huc8>
@@ -112,8 +113,10 @@ def read_many(paths, **kw) -> gpd.GeoDataFrame:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--raw", type=Path, required=True)
-    ap.add_argument("--huc", nargs="+", required=True, help="HUC code prefixes (>= 4 digits) of the study area")
-    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--huc", nargs="+", default=[], help="HUC code prefixes (>= 4 digits) of the study area")
+    ap.add_argument("--state", help="two-letter state: every HUC12 whose WBD `states` lists it (e.g. UT)")
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--list-huc4", action="store_true", help="print the HUC4s of the area (for download_nhdplus_hr.py) and exit")
     ap.add_argument("--years", nargs="+", type=int,
                     help="WRLU survey years to include (default: every utah/wrlu*.parquet found)")
     args = ap.parse_args()
@@ -121,12 +124,10 @@ def main() -> int:
     R, out = args.raw, args.out
     if any(len(h) < 4 for h in args.huc):
         ap.error("--huc prefixes need at least 4 digits")
-    for d in ("nodes", "edges"):
-        (out / d).mkdir(parents=True, exist_ok=True)
-    for f in list((out / "nodes").glob("*.parquet")) + list((out / "edges").glob("*.parquet")):
-        f.unlink()
-    huc4s = sorted({h[:4] for h in args.huc})
-    hu2s = sorted({h[:2] for h in args.huc})
+    if not args.huc and not args.state:
+        ap.error("give --huc and/or --state")
+    if args.out is None and not args.list_huc4:
+        ap.error("--out is required")
     rep: list[str] = []
     N: dict[str, gpd.GeoDataFrame] = {}
     E: dict[str, list[pd.DataFrame]] = {}
@@ -135,10 +136,29 @@ def main() -> int:
         E.setdefault(rel, []).append(df)
 
     # ---- HUC12 / HUC8 ------------------------------------------------------------------------
-    h12 = read_many([R / "wbd" / h / "WBDHU12.parquet" for h in hu2s])
-    h12 = h12[h12["huc12"].str.startswith(tuple(args.huc))].drop_duplicates("huc12")
+    hu2s = sorted({h[:2] for h in args.huc}) if not args.state else \
+        sorted(p.name for p in (R / "wbd").iterdir() if (p / "WBDHU12.parquet").exists())
+    h12 = read_many([R / "wbd" / h / "WBDHU12.parquet" for h in hu2s]).drop_duplicates("huc12")
+    if args.huc:
+        h12 = h12[h12["huc12"].str.startswith(tuple(args.huc))]
+    if args.state:
+        h12 = h12[h12["states"].fillna("").str.split(",").map(lambda l: args.state.upper() in [x.strip() for x in l])]
     if h12.empty:
-        sys.exit(f"no HUC12 starts with {args.huc}")
+        sys.exit(f"no HUC12 for --huc {args.huc} --state {args.state}")
+    huc4s = sorted(set(h12["huc12"].str[:4]))
+    hu2s = sorted({h[:2] for h in huc4s})
+    if args.list_huc4:
+        print(" ".join(huc4s))
+        return 0
+    for d in ("nodes", "edges"):
+        (out / d).mkdir(parents=True, exist_ok=True)
+    for f in list((out / "nodes").glob("*.parquet")) + list((out / "edges").glob("*.parquet")):
+        f.unlink()
+    miss = [h for h in huc4s if not (R / "nhdplus_hr" / h / "NHDPlusCatchment.parquet").exists()]
+    if miss:
+        log(f"WARNING: no NHDPlus HR for HUC4 {' '.join(miss)} (download_nhdplus_hr.py --huc4 ...); "
+            "fields there get no catchment and are left out")
+        rep.append(f"HUC4s without NHDPlus HR (left out): {' '.join(miss)}")
     h8 = read_many([R / "wbd" / h / "WBDHU8.parquet" for h in hu2s]).drop_duplicates("huc8")
     h8 = h8[h8["huc8"].isin(h12["huc12"].str[:8])]
     for g, key, name in ((h12, "huc12", "huc12"), (h8, "huc8", "huc8")):
@@ -147,10 +167,11 @@ def main() -> int:
         N[name] = with_point(g)
     add_edge("contains", edges("huc8:" + h12["huc12"].str[:8], N["huc12"]["id"], "huc8", "huc12",
                                "given:WBD huc12 starts with huc8"))
-    log(f"area: {len(h12)} HUC12 in {len(h8)} HUC8 ({', '.join(args.huc)})")
+    label = ", ".join(args.huc + ([f"state {args.state.upper()}"] if args.state else []))
+    log(f"area: {len(h12)} HUC12 in {len(h8)} HUC8, {len(huc4s)} HUC4 ({label})")
 
     # ---- Catchment (edge 2) ------------------------------------------------------------------
-    NH = [R / "nhdplus_hr" / h for h in huc4s]
+    NH = [R / "nhdplus_hr" / h for h in huc4s if h not in miss]
     cat = read_many([p / "NHDPlusCatchment.parquet" for p in NH]).drop_duplicates("NHDPlusID")
     cat = cat.drop(columns=[c for c in ("huc4",) if c in cat])
     rep.append(f"catchments without an NHDPlusID (cannot be a node): {int(cat['NHDPlusID'].isna().sum())}")
@@ -308,9 +329,9 @@ def main() -> int:
         for (a, b), n in df.groupby(["src_type", "dst_type"]).size().items():
             counts[f"edge {a} -{rel}-> {b}"] = int(n)
     secs = time.time() - t0
-    (out / "graph_meta.json").write_text(json.dumps({"huc": args.huc, "huc4": huc4s, "counts": counts,
+    (out / "graph_meta.json").write_text(json.dumps({"huc": args.huc, "state": args.state, "huc4": huc4s, "counts": counts,
                                                      "seconds": round(secs, 1)}, indent=2))
-    lines = [f"# Utah simple hydrology graph ({', '.join(args.huc)})", "", "| item | count |", "|---|---:|"]
+    lines = [f"# Utah simple hydrology graph ({label})", "", "| item | count |", "|---|---:|"]
     lines += [f"| {k} | {v:,} |" for k, v in counts.items()]
     lines += ["", "## Notes"] + [f"- {r}" for r in rep]
     (out / "graph_report.md").write_text("\n".join(lines) + "\n")
