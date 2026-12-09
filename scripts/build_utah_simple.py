@@ -13,7 +13,8 @@ NODES (one node per raw row; every raw attribute is kept unchanged)
   Catchment       NHDPlusCatchment              id catchment:<NHDPlusID>
   Flowline        NHDFlowline (+VAA, EROMMA)    id flowline:<NHDPlusID>
   Waterbody       NHDWaterbody                  id waterbody:<Permanent_Identifier>
-  Field           WRLU 2025                     id field:<OBJECTID>
+  Field           WRLU, one node per polygon per survey year   id field:<year>:<OBJECTID>
+                  (utah/wrlu.parquet = 2025, utah/wrlu_<year>.parquet = earlier years; `year` = SURV_YEAR)
   DiversionPoint  Points of Diversion, USES has "I"   id diversion_point:<OBJECTID>
   lon / lat on every node is a point inside its shape, for maps and the Neo4j location index only.
 
@@ -21,12 +22,16 @@ EDGES
   1 HUC8      contains       HUC12           given  huc12 starts with huc8
   2 HUC12     contains       Catchment       built  the HUC12 holding the largest share of the catchment's area
   3 Catchment contains       Field           built  the catchment holding the largest share of the field's area
-  4 Field     adjacent_to    Field           built  the two polygons share part of their boundary (a line, not only a corner)
+  4 Field     adjacent_to    Field           built  same year; the two polygons share part of their boundary (a line, not only a corner)
   5 Catchment drains_to      Flowline        given  same NHDPlusID
   6 Flowline  flows_to       Flowline        given  a row of NHDPlusFlow (FromNHDPID -> ToNHDPID)
   7 Flowline  passes_through Waterbody       given  WBArea_Permanent_Identifier = Permanent_Identifier
   8 Catchment contains       Waterbody       built  the catchment holding the largest share of the waterbody's area
   9 Catchment contains       DiversionPoint  built  the point lies inside the catchment polygon
+ 10 Field     previous_year  Field           built  from a field of one survey year to the field of the next earlier year
+                                                    holding the largest share of its area; stores share_new (of this
+                                                    field), share_old (of the earlier field), iou, same_shape (identical
+                                                    polygon), year_new, year_old. Filter on iou for "same field".
   "largest share" edges store `share` (0-1); adjacent_to stores `shared_m` (boundary length, metres).
   Every edge has `method` = given:<dataset field> or built:<rule>.
 
@@ -79,10 +84,10 @@ def largest_share(a_ids, a_geom, b_ids, b_geom) -> pd.DataFrame:
     tree = shapely.STRtree(b_geom)
     i, j = tree.query(a_geom, predicate="intersects")
     if not len(i):
-        return pd.DataFrame(columns=["a", "b", "share"])
+        return pd.DataFrame(columns=["a", "b", "inter", "share"])
     inter = shapely.area(shapely.intersection(a_geom[i], b_geom[j]))
     area = shapely.area(a_geom)[i]
-    df = pd.DataFrame({"a": np.asarray(a_ids)[i], "b": np.asarray(b_ids)[j],
+    df = pd.DataFrame({"a": np.asarray(a_ids)[i], "b": np.asarray(b_ids)[j], "inter": inter,
                        "share": np.where(area > 0, inter / np.maximum(area, 1e-9), 0.0)})
     df = df[df["share"] > 0].sort_values(["a", "share", "b"], ascending=[True, False, True])
     return df.drop_duplicates("a").reset_index(drop=True)
@@ -109,6 +114,8 @@ def main() -> int:
     ap.add_argument("--raw", type=Path, required=True)
     ap.add_argument("--huc", nargs="+", required=True, help="HUC code prefixes (>= 4 digits) of the study area")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--years", nargs="+", type=int,
+                    help="WRLU survey years to include (default: every utah/wrlu*.parquet found)")
     args = ap.parse_args()
     t0 = time.time()
     R, out = args.raw, args.out
@@ -212,37 +219,66 @@ def main() -> int:
                f"{wb['Permanent_Identifier'].isin(p['WBArea_Permanent_Identifier']).sum():,}")
 
     log("field ...")
-    # ---- Field (edges 3, 4) ------------------------------------------------------------------
-    w = gpd.read_parquet(R / "utah" / "wrlu.parquet")
-    w = w.drop(columns=[c for c in WRLU_DROP if c in w])
-    wm = metric(w)
-    keep = shapely.intersects(wm, area_geom)
-    w, wm = w[keep].reset_index(drop=True), wm[keep]
-    s = largest_share(w["OBJECTID"].values, wm, cat_ids, cm)
-    sel = w["OBJECTID"].isin(s["a"]).values
-    w, wm = w[sel].reset_index(drop=True), wm[sel]
-    w.insert(0, "id", "field:" + w["OBJECTID"].astype(str))
-    N["field"] = with_point(w)
-    add_edge("contains", edges("catchment:" + s["b"].astype(str), "field:" + s["a"].astype(str), "catchment", "field",
-                               "built:catchment holding the largest share of the field area", share=s["share"].round(4)))
-    rep.append(f"fields: {len(w):,} (share in one catchment < 0.9: {(s['share'] < 0.9).mean():.1%})")
-    log("field adjacency ...")
-    tree = shapely.STRtree(wm)
-    i, j = tree.query(wm, predicate="intersects")
-    m = i < j
-    i, j = i[m], j[m]
-    bnd = shapely.boundary(wm)
-    lineish, overlap = np.zeros(len(i)), np.zeros(len(i), bool)
-    for k in range(0, len(i), 50_000):  # chunks keep memory flat
-        a, b = i[k:k + 50_000], j[k:k + 50_000]
-        lineish[k:k + 50_000] = shapely.length(shapely.intersection(bnd[a], bnd[b]))
-        overlap[k:k + 50_000] = shapely.overlaps(wm[a], wm[b]) | shapely.contains(wm[a], wm[b]) | shapely.contains(wm[b], wm[a])
-    ok = (lineish > 0) | overlap
-    add_edge("adjacent_to", edges(w["id"].values[i[ok]], w["id"].values[j[ok]], "field", "field",
-                                  "built:polygons share part of their boundary", shared_m=np.round(lineish[ok], 1)))
-    deg = np.bincount(np.r_[i[ok], j[ok]], minlength=len(w))
-    rep.append(f"field adjacency: {int(ok.sum()):,} pairs; median neighbours {np.median(deg):.0f}; "
-               f"fields with none {np.mean(deg == 0):.1%}")
+    # ---- Field, one node per WRLU polygon per year (edges 3, 4, 10) ----------------------------
+    years = {}
+    for f in sorted((R / "utah").glob("wrlu*.parquet")):
+        y = pd.read_parquet(f, columns=["SURV_YEAR"])["SURV_YEAR"].dropna().astype(str).mode()
+        if len(y) and (args.years is None or int(y[0]) in args.years):
+            years[int(y[0])] = f
+    if not years:
+        sys.exit("no WRLU file for the requested --years in " + str(R / "utah"))
+    prev = None  # (year, ids, metric geometries, areas) of the next newer year processed
+    fields = []
+    for yr in sorted(years, reverse=True):
+        w = gpd.read_parquet(years[yr])
+        w = w.drop(columns=[c for c in WRLU_DROP if c in w])
+        wm = metric(w)
+        keep = shapely.intersects(wm, area_geom)
+        w, wm = w[keep].reset_index(drop=True), wm[keep]
+        s = largest_share(w["OBJECTID"].values, wm, cat_ids, cm)
+        sel = w["OBJECTID"].isin(s["a"]).values
+        w, wm = w[sel].reset_index(drop=True), wm[sel]
+        w.insert(0, "id", f"field:{yr}:" + w["OBJECTID"].astype(str))
+        w.insert(1, "year", yr)
+        fields.append(with_point(w))
+        add_edge("contains", edges("catchment:" + s["b"].astype(str), f"field:{yr}:" + s["a"].astype(str),
+                                   "catchment", "field", "built:catchment holding the largest share of the field area",
+                                   share=s["share"].round(4)))
+        rep.append(f"fields {yr}: {len(w):,} (share in one catchment < 0.9: {(s['share'] < 0.9).mean():.1%})")
+        log(f"field adjacency {yr} ...")
+        tree = shapely.STRtree(wm)
+        i, j = tree.query(wm, predicate="intersects")
+        m = i < j
+        i, j = i[m], j[m]
+        bnd = shapely.boundary(wm)
+        lineish, overlap = np.zeros(len(i)), np.zeros(len(i), bool)
+        for k in range(0, len(i), 50_000):  # chunks keep memory flat
+            a, b = i[k:k + 50_000], j[k:k + 50_000]
+            lineish[k:k + 50_000] = shapely.length(shapely.intersection(bnd[a], bnd[b]))
+            overlap[k:k + 50_000] = shapely.overlaps(wm[a], wm[b]) | shapely.contains(wm[a], wm[b]) | shapely.contains(wm[b], wm[a])
+        ok = (lineish > 0) | overlap
+        add_edge("adjacent_to", edges(w["id"].values[i[ok]], w["id"].values[j[ok]], "field", "field",
+                                      "built:polygons share part of their boundary (same year)",
+                                      shared_m=np.round(lineish[ok], 1)))
+        deg = np.bincount(np.r_[i[ok], j[ok]], minlength=len(w))
+        rep.append(f"field adjacency {yr}: {int(ok.sum()):,} pairs; median neighbours {np.median(deg):.0f}; "
+                   f"fields with none {np.mean(deg == 0):.1%}")
+        if prev is not None:  # edge 10: each field of the newer year -> the field of this year at the same place
+            ny, nids, nm, narea = prev
+            t = largest_share(np.arange(len(nids)), nm, np.arange(len(w)), wm)
+            a, b = t["a"].values.astype(int), t["b"].values.astype(int)
+            inter, area_old = t["inter"].values, shapely.area(wm)[b]
+            same = shapely.equals(nm[a], wm[b])
+            add_edge("previous_year", edges(nids[a], w["id"].values[b], "field", "field",
+                                            "built:field of the earlier year holding the largest share of this field's area",
+                                            share_new=np.round(t["share"].values, 4),
+                                            share_old=np.round(inter / np.maximum(area_old, 1e-9), 4),
+                                            iou=np.round(inter / np.maximum(narea[a] + area_old - inter, 1e-9), 4),
+                                            same_shape=same, year_new=[ny] * len(a), year_old=[yr] * len(a)))
+            rep.append(f"previous_year {ny} -> {yr}: {len(a):,} of {len(nids):,} fields matched; identical shape "
+                       f"{same.mean():.1%}; IoU >= 0.9 {(t['inter'].values / np.maximum(narea[a] + area_old - inter, 1e-9) >= 0.9).mean():.1%}")
+        prev = (yr, w["id"].values, wm, shapely.area(wm))
+    N["field"] = pd.concat(fields, ignore_index=True)
 
     log("diversion points ...")
     # ---- DiversionPoint (edge 9) -------------------------------------------------------------

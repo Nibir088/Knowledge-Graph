@@ -192,21 +192,23 @@ RETURN CASE WHEN size(kinds) = 0 THEN 'no source linked'
 """
 
 QUERIES_UTAH_SIMPLE = """// Pattern queries for the simple Utah graph (scripts/build_utah_simple.py).
-// Field properties are the raw WRLU columns: CropGroup, Description, IRR_Method, LU_Group, Acres, Landuse ...
-// Parameters, e.g. :param huc12 => '160202020503'   :param waterbody => 'waterbody:<Permanent_Identifier>'
+// Field = one WRLU polygon in one survey year (f.year). Properties are the raw WRLU columns:
+// CropGroup, Description, IRR_Method, LU_Group, Acres, Landuse ...
+// Parameters, e.g. :param year => 2025   :param huc12 => '160202020503'
+//                  :param waterbody => 'waterbody:<Permanent_Identifier>'   :param field => 'field:2025:<OBJECTID>'
 
-// 1. Crop mix of a HUC12 (acres by crop group)
-MATCH (:HUC12 {huc12: $huc12})-[:CONTAINS]->(:Catchment)-[:CONTAINS]->(f:Field)
+// 1. Crop mix of a HUC12 in a year (acres by crop group)
+MATCH (:HUC12 {huc12: $huc12})-[:CONTAINS]->(:Catchment)-[:CONTAINS]->(f:Field {year: $year})
 WHERE f.Landuse = 'Agricultural'
 RETURN f.CropGroup AS crop, count(*) AS fields, round(sum(f.Acres)) AS acres ORDER BY acres DESC;
 
-// 2. Do neighbours grow the same crop? (pairs of adjacent agricultural fields)
-MATCH (a:Field)-[:ADJACENT_TO]-(b:Field)
+// 2. Do neighbours grow the same crop? (adjacent agricultural fields, one year)
+MATCH (a:Field {year: $year})-[:ADJACENT_TO]-(b:Field)
 WHERE a.Landuse = 'Agricultural' AND b.Landuse = 'Agricultural' AND a.id < b.id
 RETURN a.CropGroup = b.CropGroup AS same_crop, count(*) AS pairs;
 
 // 3. Irrigation method vs the kind of water points in the same catchment
-MATCH (c:Catchment)-[:CONTAINS]->(f:Field {LU_Group: 'Active IR'})
+MATCH (c:Catchment)-[:CONTAINS]->(f:Field {year: $year, LU_Group: 'Active IR'})
 WITH c, f, COUNT { (c)-[:CONTAINS]->(:DiversionPoint {TYPE: 'Underground'}) } AS wells,
      COUNT { (c)-[:CONTAINS]->(:DiversionPoint {TYPE: 'Surface'}) } AS surface
 RETURN CASE WHEN wells > 0 AND surface = 0 THEN 'wells only' WHEN surface > 0 AND wells = 0 THEN 'surface only'
@@ -218,11 +220,11 @@ ORDER BY points_in_catchment, acres DESC;
 MATCH (w:Waterbody {id: $waterbody})<-[:PASSES_THROUGH]-(inlake:Flowline)
 MATCH (c:Catchment)-[:DRAINS_TO]->(:Flowline)-[:FLOWS_TO*0..1000]->(inlake)
 WITH DISTINCT c
-MATCH (c)-[:CONTAINS]->(f:Field) WHERE f.Landuse = 'Agricultural'
+MATCH (c)-[:CONTAINS]->(f:Field {year: $year}) WHERE f.Landuse = 'Agricultural'
 RETURN f.CropGroup AS crop, round(sum(f.Acres)) AS acres ORDER BY acres DESC;
 
 // 5. Idle / fallow fields whose neighbours are all actively irrigated
-MATCH (f:Field {LU_Group: 'Idle/Fallow'})
+MATCH (f:Field {year: $year, LU_Group: 'Idle/Fallow'})
 WITH f, COUNT { (f)-[:ADJACENT_TO]-(:Field) } AS n, COUNT { (f)-[:ADJACENT_TO]-(:Field {LU_Group: 'Active IR'}) } AS active
 WHERE n > 0 AND n = active
 RETURN count(f) AS fallow_islands, round(sum(f.Acres)) AS acres;
@@ -230,13 +232,31 @@ RETURN count(f) AS fallow_islands, round(sum(f.Acres)) AS acres;
 // 6. Catchments with no stream (closed basins): fields and wells inside
 MATCH (c:Catchment) WHERE NOT (c)-[:DRAINS_TO]->()
 RETURN count(c) AS catchments,
-       sum(COUNT { (c)-[:CONTAINS]->(:Field {Landuse: 'Agricultural'}) }) AS ag_fields,
+       sum(COUNT { (c)-[:CONTAINS]->(:Field {year: $year, Landuse: 'Agricultural'}) }) AS ag_fields,
        sum(COUNT { (c)-[:CONTAINS]->(:DiversionPoint {TYPE: 'Underground'}) }) AS well_rows;
 
 // 7. Downstream path from a field to the end of the river network
 MATCH (f:Field {id: $field})<-[:CONTAINS]-(:Catchment)-[:DRAINS_TO]->(start:Flowline)
 MATCH p = (start)-[:FLOWS_TO*0..1000]->(last:Flowline) WHERE NOT (last)-[:FLOWS_TO]->()
 RETURN p LIMIT 1;
+
+// 8. TEMPORAL: crop changes from the previous survey year (same field: iou >= 0.9)
+MATCH (n:Field {year: $year})-[e:PREVIOUS_YEAR]->(o:Field)
+WHERE e.iou >= 0.9 AND n.Landuse = 'Agricultural'
+RETURN o.CropGroup AS before, n.CropGroup AS after, count(*) AS fields, round(sum(n.Acres)) AS acres
+ORDER BY acres DESC LIMIT 25;
+
+// 9. TEMPORAL: fields that switched to drip, and what they used before
+MATCH (n:Field)-[e:PREVIOUS_YEAR]->(o:Field)
+WHERE e.iou >= 0.9 AND n.IRR_Method = 'Drip' AND o.IRR_Method <> 'Drip'
+RETURN e.year_old + '->' + e.year_new AS years, o.IRR_Method AS before, n.Description AS crop, count(*) AS fields
+ORDER BY years, fields DESC;
+
+// 10. TEMPORAL: full history of one field (follow previous_year back through every year)
+MATCH p = (f:Field {id: $field})-[:PREVIOUS_YEAR*0..10]->(old:Field)
+WHERE NOT (old)-[:PREVIOUS_YEAR]->()
+RETURN [x IN nodes(p) | toString(x.year) + ' ' + x.Description + ' / ' + x.IRR_Method + ' / ' + x.LU_Group] AS history,
+       [r IN relationships(p) | r.iou] AS iou;
 """
 
 if __name__ == "__main__":

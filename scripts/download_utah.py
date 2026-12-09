@@ -13,9 +13,11 @@ All layers come from the State of Utah ArcGIS Online server (services.arcgis.com
   network_lines        ... lines between nodes (FromNode, ToNode, FlowlineType, NHDId)
   network_fields       ... polygons served by the network (NodeId, DistributionSystem)
   network_paths        ... table: which water right uses which network path (wrnum, SystemId)
+  wrlu_2017 ... wrlu_2024  earlier WRLU years, same columns (only when named in --layers)
 
     python scripts/download_utah.py --out raw/utah
     python scripts/download_utah.py --out raw/utah --bbox -112.3 39.7 -111.0 41.0 --layers wrlu place_of_use
+    python scripts/download_utah.py --out raw/utah --layers wrlu_2024 wrlu_2023 wrlu_2022 wrlu_2021
 
 Writes <out>/<layer>.parquet (GeoParquet, EPSG:4326; network_paths has no geometry) and
 <out>/download_meta.json (source URL, row count and date of each layer). --bbox keeps features that
@@ -36,6 +38,15 @@ import requests
 BASE = "https://services.arcgis.com/ZzrwjTRez6FJiOq4/ArcGIS/rest/services"
 LAYERS = {   # name -> (service, layer id or None = first layer of the service)
     "wrlu": ("WaterRelatedLandUse_2025", 27),
+    # earlier WRLU years (same columns); not downloaded unless named in --layers
+    "wrlu_2024": ("WRLU_2024_Publish", None),
+    "wrlu_2023": ("WaterRelatedLandUse_2023", None),
+    "wrlu_2022": ("WaterRelatedLandUse_2022", None),
+    "wrlu_2021": ("Water_Related_Land_Use_(2021)", None),
+    "wrlu_2020": ("Water_Related_Land_Use_(2020)", None),
+    "wrlu_2019": ("WaterRelatedLandUse_2019", None),
+    "wrlu_2018": ("Water_Related_Land_Use_Statewide_2018", None),
+    "wrlu_2017": ("Water_Related_Land_Use_Statewide_2017_1", None),
     "points_of_diversion": ("Utah_Points_of_Diversion", 0),
     "place_of_use": ("Utah_Place_of_Use_Irrigation", 0),
     "aquifers": ("Aquifer_Areas", None),
@@ -86,10 +97,13 @@ def download_layer(session, url, bbox=None, where="1=1"):
                          "inSR": 4326, "spatialRel": "esriSpatialRelIntersects"})
     else:
         base.update({"f": "json"})
-    count = get(session, f"{url}/query", {k: v for k, v in base.items()
-                                          if k not in ("orderByFields", "resultRecordCount", "outSR")}
-                | {"returnCountOnly": "true", "f": "json"}).get("count")
-    log(f"  {count:,} features, {page} per request")
+    try:
+        count = get(session, f"{url}/query", {k: v for k, v in base.items()
+                                              if k not in ("orderByFields", "resultRecordCount", "outSR")}
+                    | {"returnCountOnly": "true", "f": "json"}, tries=2).get("count")
+    except Exception:  # noqa: BLE001  some services refuse a count with a bbox; paging still works
+        count = None
+    log(f"  {count if count is not None else '?'} features, {page} per request")
     frames, off = [], 0
     while True:
         d = get(session, f"{url}/query", base | {"resultOffset": off})
@@ -102,7 +116,7 @@ def download_layer(session, url, bbox=None, where="1=1"):
             frames.append(pd.DataFrame([f["attributes"] for f in feats]))
         off += len(feats)
         if off % (page * 20) == 0:
-            log(f"  {off:,} / {count:,}")
+            log(f"  {off:,} / {count or '?'}")
         if not (d.get("exceededTransferLimit") or d.get("properties", {}).get("exceededTransferLimit")) \
                 and len(feats) < page:
             break
@@ -115,7 +129,8 @@ def download_layer(session, url, bbox=None, where="1=1"):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, default=Path("raw/utah"))
-    ap.add_argument("--layers", nargs="+", default=list(LAYERS), choices=list(LAYERS))
+    ap.add_argument("--layers", nargs="+", default=[k for k in LAYERS if not k.startswith("wrlu_")],
+                    choices=list(LAYERS), help="default: all but the earlier WRLU years (wrlu_2017 ... wrlu_2024)")
     ap.add_argument("--bbox", nargs=4, type=float, metavar=("MINLON", "MINLAT", "MAXLON", "MAXLAT"))
     ap.add_argument("--wrlu-service", default=None,
                     help="another WRLU year, as 'Service/FeatureServer/<layer>' (default: 2025 statewide)")
