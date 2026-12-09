@@ -293,6 +293,30 @@ Pilot (4 HUC8s, 115 HUC12s, 2.5 min, 3.3 GB peak): 28,072 fields, 48,606 diversi
 catchments, 13,372 flowlines, 3,063 waterbodies; 52,353 field neighbour pairs. Neo4j import: 107,839
 nodes, 174,685 relationships; all 7 example queries run in < 3 s.
 
+#### Field pixels: AlphaEarth, TESSERA, NAIP
+
+`scripts/field_pixels.py` extracts every pixel of each agricultural field (WRLU `Landuse = Agricultural`) for
+every survey year in a graph. A pixel belongs to a field when its centre lies inside the polygon.
+
+| Source | Pixel | Values | Years | Output (in `<graph>/features/`) |
+|---|---|---|---|---|
+| `aef` AlphaEarth (Earth Engine `GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL`) | 10 m | A00..A63 | field year | `aef/year=<y>/block_*.parquet`: field, x, y, epsg, A00..A63 |
+| `tessera` TESSERA v1.1 (geotessera) | 10 m | T000..T127 | field year | `tessera/year=<y>/tile_*.parquet`: field, x, y, epsg, T000..T127 |
+| `naip` NAIP (Planetary Computer) | 0.6 m | R, G, B, NIR, mask | 2021, 2024 | `naip/<naip_year>/<year>/<OBJECTID//1000>/<OBJECTID>.tif` + `naip/index_<naip_year>.parquet` |
+
+`<source>_fields_<year>.parquet` counts pixels per field (0 = no pixel centre inside the field). Runs resume.
+
+```bash
+pip install earthengine-api "geotessera>=0.11" pystac-client planetary-computer   # geotessera needs Python >= 3.12
+earthengine authenticate
+python scripts/field_pixels.py aef --graph graph_UT_state --plan                    # counts and sizes, no download
+python scripts/field_pixels.py aef --graph graph_UT_state --huc12 160202020503 --ee-project <project>   # small test
+python scripts/field_pixels.py aef --graph graph_UT_state --ee-project <project> --workers 16
+python scripts/field_pixels.py tessera --graph graph_UT_state --raw-dir $R/tessera
+python scripts/field_pixels.py naip --graph graph_UT_state            # --match nearest: 2022/2023/2025 fields get the nearest NAIP year
+```
+Read one source as a table: `pyarrow.dataset.dataset("graph_UT_state/features/aef", partitioning="hive")`.
+
 ### Map of the discharges dataset
 
 ```bash
