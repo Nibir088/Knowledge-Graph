@@ -245,7 +245,7 @@ raw attributes, and every edge is either given by an ID in the data or made by o
 | Node | Source | id |
 |---|---|---|
 | `HUC8`, `HUC12` | WBD | `huc8:<code>`, `huc12:<code>` |
-| `Catchment` | NHDPlusCatchment | `catchment:<NHDPlusID>` |
+| `Catchment` | NHDPlusCatchment + by the same NHDPlusID: its stream (VAA: StreamOrde, MaxElevSmo/MinElevSmo cm, Slope m/m, TotDASqKm; EROM: QAMA ft³/s, VAMA ft/s), IncrROMA (RunOffMA mm/yr), IncrClimate (PrecipMM01..12 mm×100, TempMM01..12 °C×100); derived `precip_mm_yr`, `temp_c_yr` | `catchment:<NHDPlusID>` |
 | `Flowline` | NHDFlowline (+ VAA, EROMMA by the same id) | `flowline:<NHDPlusID>` |
 | `Waterbody` | NHDWaterbody | `waterbody:<Permanent_Identifier>` |
 | `Field` | WRLU, one node per polygon per survey year (all raw columns: CropGroup, Description, IRR_Method, LU_Group, Acres, ...; `year`) | `field:<year>:<OBJECTID>` |
@@ -261,6 +261,7 @@ raw attributes, and every edge is either given by an ID in the data or made by o
 | Field `previous_year` Field | built | the field of the next earlier year holding the largest share of this field's area (`iou`, `share_new`, `share_old`, `same_shape`) |
 | Catchment `drains_to` Flowline | given | same NHDPlusID |
 | Flowline `flows_to` Flowline | given | NHDPlusFlow |
+| Catchment `flows_to` Catchment | given | NHDPlusFlow between the catchments' flowlines (same NHDPlusID); through flowlines without a catchment when needed (`hops`) |
 | Flowline `passes_through` Waterbody | given | WBArea_Permanent_Identifier |
 
 ```bash

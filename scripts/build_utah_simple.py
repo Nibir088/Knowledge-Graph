@@ -11,7 +11,9 @@ with one of them. --state UT takes every HUC12 whose WBD `states` column lists U
 NODES (one node per raw row; every raw attribute is kept unchanged)
   HUC8            WBD WBDHU8                    id huc8:<huc8>
   HUC12           WBD WBDHU12                   id huc12:<huc12>
-  Catchment       NHDPlusCatchment              id catchment:<NHDPlusID>
+  Catchment       NHDPlusCatchment (+ its own stream's VAA and EROM, IncrROMA, IncrClimate; same NHDPlusID)
+                                                id catchment:<NHDPlusID>
+                  derived: precip_mm_yr = sum(PrecipMM01..12) / 100, temp_c_yr = mean(TempMM01..12) / 100
   Flowline        NHDFlowline (+VAA, EROMMA)    id flowline:<NHDPlusID>
   Waterbody       NHDWaterbody                  id waterbody:<Permanent_Identifier>
   Field           WRLU, one node per polygon per survey year   id field:<year>:<OBJECTID>
@@ -33,6 +35,9 @@ EDGES
                                                     holding the largest share of its area; stores share_new (of this
                                                     field), share_old (of the earlier field), iou, same_shape (identical
                                                     polygon), year_new, year_old. Filter on iou for "same field".
+ 11 Catchment flows_to       Catchment       given  NHDPlusFlow between the two catchments' flowlines (same NHDPlusID);
+                                                    where the next flowline has no catchment, followed on to the first
+                                                    one that has (hops = flowlines walked, 1 = direct)
   "largest share" edges store `share` (0-1); adjacent_to stores `shared_m` (boundary length, metres).
   Every edge has `method` = given:<dataset field> or built:<rule>.
 
@@ -92,6 +97,42 @@ def largest_share(a_ids, a_geom, b_ids, b_geom) -> pd.DataFrame:
                        "share": np.where(area > 0, inter / np.maximum(area, 1e-9), 0.0)})
     df = df[df["share"] > 0].sort_values(["a", "share", "b"], ascending=[True, False, True])
     return df.drop_duplicates("a").reset_index(drop=True)
+
+
+def read_table(dirs, name: str) -> pd.DataFrame:
+    """An NHDPlus HR attribute table for all HUC4 folders (empty frame if the file is missing)."""
+    parts = [pd.read_parquet(p / f"{name}.parquet") for p in dirs if (p / f"{name}.parquet").exists()]
+    if not parts:
+        log(f"WARNING: {name}.parquet missing (re-run download_nhdplus_hr.py --force)")
+        return pd.DataFrame({"NHDPlusID": pd.Series(dtype="int64")})
+    df = pd.concat(parts).drop(columns=["huc4"], errors="ignore").dropna(subset=["NHDPlusID"])
+    return df.astype({"NHDPlusID": "int64"}).drop_duplicates("NHDPlusID")
+
+
+def catchment_links(flow: pd.DataFrame, all_cats: set, area_cats) -> pd.DataFrame:
+    """Catchment -> next catchment downstream. Catchments share the NHDPlusID of their flowline, so a direct
+    NHDPlusFlow row is the link (hops = 1). Where the next flowline has no catchment (pipes, some canals,
+    connectors), follow NHDPlusFlow on until a flowline that has one (hops = flowlines walked)."""
+    down: dict[int, list[int]] = {}
+    for a, b in zip(flow["FromNHDPID"].astype("int64"), flow["ToNHDPID"].astype("int64")):
+        if b != 0:
+            down.setdefault(a, []).append(b)
+    area = set(int(c) for c in area_cats)
+    rows = []
+    for c in area:
+        stack, seen = [(t, 1) for t in down.get(c, [])], set()
+        while stack:
+            n, h = stack.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            if n in all_cats:  # first catchment downstream on this branch
+                if n in area and n != c:
+                    rows.append((c, n, h))
+                continue
+            if h < 200:
+                stack.extend((t, h + 1) for t in down.get(n, []))
+    return pd.DataFrame(rows, columns=["src", "dst", "hops"]).drop_duplicates(["src", "dst"])
 
 
 def edges(src, dst, src_type, dst_type, method, **attrs) -> pd.DataFrame:
@@ -184,6 +225,18 @@ def main() -> int:
     s = largest_share(cat["NHDPlusID"].values, cm, h12["huc12"].values, h12m)
     cat = cat[cat["NHDPlusID"].isin(s["a"])].reset_index(drop=True)
     cm = metric(cat)
+    # attributes keyed on the same NHDPlusID: the catchment's own stream (VAA, EROM) and climate tables
+    vaa = read_table(NH, "NHDPlusFlowlineVAA")
+    ero = read_table(NH, "NHDPlusEROMMA")
+    clim = read_table(NH, "NHDPlusIncrROMA").merge(read_table(NH, "NHDPlusIncrClimate"), on="NHDPlusID", how="outer")
+    cat = cat.merge(vaa, on="NHDPlusID", how="left").merge(ero, on="NHDPlusID", how="left") \
+             .merge(clim, on="NHDPlusID", how="left")
+    pm, tm = [f"PrecipMM{m:02d}" for m in range(1, 13)], [f"TempMM{m:02d}" for m in range(1, 13)]
+    if set(pm + tm) <= set(cat.columns):  # derived: the annual tables are empty in NHDPlus HR
+        cat["precip_mm_yr"] = (cat[pm].sum(axis=1, min_count=12) / 100).round(1)
+        cat["temp_c_yr"] = (cat[tm].mean(axis=1) / 100).round(2)
+    rep.append(f"catchments with climate values: {int(cat['RunOffMA'].notna().sum()) if 'RunOffMA' in cat else 0:,}; "
+               f"with stream values (VAA): {int(cat['StreamOrde'].notna().sum()):,}")
     cat.insert(0, "id", "catchment:" + cat["NHDPlusID"].astype(str))
     N["catchment"] = with_point(cat)
     add_edge("contains", edges("huc12:" + s["b"], "catchment:" + s["a"].astype(str), "huc12", "catchment",
@@ -195,10 +248,7 @@ def main() -> int:
     log("flowline ...")
     # ---- Flowline (edges 5, 6) ---------------------------------------------------------------
     fl = read_many([p / "NHDFlowline.parquet" for p in NH]).drop_duplicates("NHDPlusID")
-    vaa = pd.concat([pd.read_parquet(p / "NHDPlusFlowlineVAA.parquet") for p in NH]).drop_duplicates("NHDPlusID")
-    ero = pd.concat([pd.read_parquet(p / "NHDPlusEROMMA.parquet") for p in NH]).drop_duplicates("NHDPlusID")
-    fl = fl.merge(vaa.drop(columns=["huc4"], errors="ignore"), on="NHDPlusID", how="left") \
-           .merge(ero.drop(columns=["huc4"], errors="ignore"), on="NHDPlusID", how="left")  # same id = same object
+    fl = fl.merge(vaa, on="NHDPlusID", how="left").merge(ero, on="NHDPlusID", how="left")  # same id = same object
     fl = fl.drop(columns=[c for c in ("huc4",) if c in fl])
     fl = fl[fl["NHDPlusID"].notna()].astype({"NHDPlusID": "int64"})
     has_cat = fl["NHDPlusID"].isin(cat_ids)
@@ -220,6 +270,19 @@ def main() -> int:
     add_edge("flows_to", edges("flowline:" + flow["FromNHDPID"].astype(str), "flowline:" + flow["ToNHDPID"].astype(str),
                                "flowline", "flowline", "given:NHDPlusFlow"))
     rep.append(f"flowlines: {len(fl):,} ({int(no_cat_in.sum()):,} without a catchment, kept by midpoint in area)")
+
+    # ---- Catchment flows_to Catchment (edge 11) ----------------------------------------------
+    allflow = pd.concat([pd.read_parquet(p / "NHDPlusFlow.parquet") for p in NH]).dropna(subset=["FromNHDPID", "ToNHDPID"])
+    allcat = pd.concat([pd.read_parquet(p / "NHDPlusCatchment.parquet", columns=["NHDPlusID"]) for p in NH])["NHDPlusID"]
+    cc = catchment_links(allflow, set(allcat.dropna().astype("int64")), cat_ids)
+    add_edge("flows_to", edges("catchment:" + cc["src"].astype(str), "catchment:" + cc["dst"].astype(str),
+                               "catchment", "catchment",
+                               np.where(cc["hops"] == 1, "given:NHDPlusFlow (same NHDPlusID as the catchments)",
+                                        "given:NHDPlusFlow path through flowlines without a catchment"),
+                               hops=cc["hops"]))
+    rep.append(f"catchment flows_to catchment: {len(cc):,} ({int((cc['hops'] > 1).sum()):,} through flowlines without "
+               f"a catchment); catchments with no downstream catchment in the area: "
+               f"{len(set(cat_ids) - set(cc['src'])):,}")
 
     log("waterbody ...")
     # ---- Waterbody (edges 7, 8) --------------------------------------------------------------

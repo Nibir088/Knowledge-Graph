@@ -32,11 +32,13 @@ EDGES = [  # (rel, src_type, dst_type, colour, directed, shown)
     ("contains", "catchment", "diversion_point", "#fbbf24", True, False),
     ("drains_to", "catchment", "flowline", "#c084fc", True, True),
     ("flows_to", "flowline", "flowline", "#38bdf8", True, True),
+    ("flows_to", "catchment", "catchment", "#f97316", True, False),
     ("passes_through", "flowline", "waterbody", "#0ea5e9", True, True),
     ("adjacent_to", "field", "field", "#f472b6", False, False),
     ("previous_year", "field", "field", "#fde047", True, False),
 ]
-GIVEN = {("contains", "huc8"), ("drains_to", "catchment"), ("flows_to", "flowline"), ("passes_through", "flowline")}
+GIVEN = {("contains", "huc8"), ("drains_to", "catchment"), ("flows_to", "flowline"), ("flows_to", "catchment"),
+         ("passes_through", "flowline")}
 
 
 def schema_box() -> str:
@@ -47,7 +49,8 @@ def schema_box() -> str:
     rel = [("HUC8 → contains → HUC12", True), ("HUC12 → contains → Catchment", False),
            ("Catchment → contains → Field", False), ("Catchment → contains → Waterbody", False),
            ("Catchment → contains → DiversionPoint", False), ("Catchment → drains_to → Flowline", True),
-           ("Flowline → flows_to → Flowline", True), ("Flowline → passes_through → Waterbody", True),
+           ("Flowline → flows_to → Flowline", True), ("Catchment → flows_to → Catchment", True),
+           ("Flowline → passes_through → Waterbody", True),
            ("Field — adjacent_to — Field (same year)", False),
            ("Field → previous_year → Field (same place, earlier year)", False)]
     rows += "<div style='margin-top:6px'><b>Edges</b> (solid = given, dashed = built)</div>"

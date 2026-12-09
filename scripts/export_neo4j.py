@@ -257,6 +257,23 @@ MATCH p = (f:Field {id: $field})-[:PREVIOUS_YEAR*0..10]->(old:Field)
 WHERE NOT (old)-[:PREVIOUS_YEAR]->()
 RETURN [x IN nodes(p) | toString(x.year) + ' ' + x.Description + ' / ' + x.IRR_Method + ' / ' + x.LU_Group] AS history,
        [r IN relationships(p) | r.iou] AS iou;
+
+// 11. Upstream of a field: every catchment that drains to the field's catchment (catchment FLOWS_TO chain),
+//     with area-weighted precipitation, mean runoff and the largest stream order
+MATCH (f:Field {id: $field})<-[:CONTAINS]-(c:Catchment)
+MATCH (u:Catchment)-[:FLOWS_TO*0..2000]->(c)
+WITH DISTINCT c, u
+RETURN c.id AS catchment, count(u) AS upstream_catchments, round(sum(u.AreaSqKm), 1) AS upstream_km2,
+       round(sum(u.precip_mm_yr * u.AreaSqKm) / sum(u.AreaSqKm)) AS precip_mm_yr,
+       round(avg(u.RunOffMA)) AS runoff_mm_yr, max(u.StreamOrde) AS max_stream_order,
+       c.QAMA AS flow_cfs_at_field, c.Slope AS stream_slope;
+
+// 12. Irrigation method by the rainfall and stream slope of the field's catchment
+MATCH (c:Catchment)-[:CONTAINS]->(f:Field {year: $year, LU_Group: 'Active IR'})
+RETURN CASE WHEN c.precip_mm_yr < 300 THEN '< 300 mm' WHEN c.precip_mm_yr < 500 THEN '300-500 mm' ELSE '>= 500 mm' END AS rain,
+       CASE WHEN c.Slope < 0.005 THEN 'flat (< 0.5%)' ELSE 'sloped' END AS stream_slope,
+       f.IRR_Method AS method, count(*) AS fields, round(sum(f.Acres)) AS acres
+ORDER BY rain, stream_slope, acres DESC;
 """
 
 if __name__ == "__main__":

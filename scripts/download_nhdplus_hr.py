@@ -14,8 +14,13 @@ For every HUC4 the script
     NHDFlowline           NHDPlusID, FType, FCode, LengthKM,                        reach nodes V_R,
                           WBArea_Permanent_Identifier, Permanent_Identifier         reach-pond links
     NHDPlusFlow           FromNHDPID, ToNHDPID                                      flows_to edges
-    NHDPlusFlowlineVAA    NHDPlusID, Divergence, HydroSeq, StreamOrde               split share f_e, acyclicity
-    NHDPlusEROMMA         NHDPlusID, QAMA, VAMA                                     Q_w, tau_e = LengthKM / VAMA
+    NHDPlusFlowlineVAA    NHDPlusID, Divergence, HydroSeq, StreamOrde, StreamLeve,  split share f_e, acyclicity,
+                          UpHydroSeq, DnHydroSeq, TerminalPa, TotDASqKm,            stream attributes
+                          ArbolateSu, MaxElevSmo, MinElevSmo, Slope, SlopeLenKm
+    NHDPlusEROMMA         NHDPlusID, QAMA, VAMA, QIncrAMA, QEMA, VEMA               Q_w, tau_e = LengthKM / VAMA
+    NHDPlusIncrROMA       NHDPlusID, RunOffMA                                       catchment runoff
+    NHDPlusIncrClimate    NHDPlusID, PrecipMM01..12, TempMM01..12                   catchment climate
+                          (joined from the 24 NHDPlusIncr{Precip,Temp}MMxx tables)
     NHDPlusCatchment      NHDPlusID, AreaSqKm, geometry                             drains_to weights
     NHDWaterbody          Permanent_Identifier, NHDPlusID, FType, FCode,            pond nodes V_P
                           AreaSqKm, FDate, geometry
@@ -29,7 +34,10 @@ Output layout:
     <out>/<HUC4>/<layer>.parquet           per HUC4
     <out>/merged/<layer>.parquet           with --merge (all requested HUC4s)
 
-Units / nodata (as published by USGS): QAMA in ft^3/s, VAMA in ft/s, LengthKM in km,
+Units / nodata (as published by USGS): QAMA, QEMA, QIncrAMA in ft^3/s, VAMA, VEMA in ft/s, LengthKM in km,
+MaxElevSmo / MinElevSmo in cm, Slope in m/m, TotDASqKm in km^2, ArbolateSu in km, RunOffMA in mm/yr,
+PrecipMMxx in mm x 100, TempMMxx in deg C x 100 (long-term monthly means over the catchment). -9998 in the
+elevation / slope fields is written as NaN.
 so travel time in seconds is tau_e = LengthKM * 1000 / (VAMA * 0.3048). EROM
 sentinel values (-9998, -9999) and DivFrac = -9998 are written as NaN,
 StreamOrde = -9 (no order assigned) as missing. Islands / some VPUs have no
@@ -75,8 +83,11 @@ LAYERS: dict[str, tuple[list[str], bool]] = {
         True,
     ),
     "NHDPlusFlow": (["FromNHDPID", "ToNHDPID"], False),
-    "NHDPlusFlowlineVAA": (["NHDPlusID", "Divergence", "HydroSeq", "StreamOrde"], False),
-    "NHDPlusEROMMA": (["NHDPlusID", "QAMA", "VAMA"], False),
+    "NHDPlusFlowlineVAA": (["NHDPlusID", "Divergence", "HydroSeq", "StreamOrde", "StreamLeve", "UpHydroSeq",
+                            "DnHydroSeq", "TerminalPa", "TotDASqKm", "ArbolateSu", "MaxElevSmo", "MinElevSmo",
+                            "Slope", "SlopeLenKm"], False),
+    "NHDPlusEROMMA": (["NHDPlusID", "QAMA", "VAMA", "QIncrAMA", "QEMA", "VEMA"], False),
+    "NHDPlusIncrROMA": (["NHDPlusID", "RunOffMA"], False),
     "NHDPlusCatchment": (["NHDPlusID", "AreaSqKm"], True),
     "NHDWaterbody": (
         ["Permanent_Identifier", "NHDPlusID", "FType", "FCode", "AreaSqKm", "FDate"],
@@ -90,7 +101,15 @@ LAYERS: dict[str, tuple[list[str], bool]] = {
 }
 
 # integer ID columns (stored as 14-digit doubles in the GDB)
-ID_COLUMNS = ("NHDPlusID", "FromNHDPID", "ToNHDPID", "HydroSeq", "NodeNumber", "FeatureID")
+ID_COLUMNS = ("NHDPlusID", "FromNHDPID", "ToNHDPID", "HydroSeq", "UpHydroSeq", "DnHydroSeq", "TerminalPa",
+              "NodeNumber", "FeatureID")
+
+# monthly catchment climate (the annual tables NHDPlusIncrPrecipMA / IncrTempMA are empty in NHDPlus HR):
+# 24 tables NHDPlusIncr{Precip,Temp}MM01..12 joined on NHDPlusID into one output, NHDPlusIncrClimate.
+# Field names as published, except August temperature, published as `TempVMM08`, written as TempMM08.
+CLIMATE = "NHDPlusIncrClimate"
+CLIMATE_TABLES = {f"NHDPlusIncr{v}MM{m:02d}": f"{v}MM{m:02d}" for v in ("Precip", "Temp") for m in range(1, 13)}
+OUTPUTS = [*LAYERS, CLIMATE]
 
 # NHD FType codes -> names (added as `ftype_name` for readability)
 FLOWLINE_FTYPES = {
@@ -233,6 +252,29 @@ def read_layer(gdb: Path, layer: str, fields: list[str], spatial: bool, bbox=Non
     return df.rename(columns={v: k for k, v in colmap.items()})
 
 
+def read_climate(gdb: Path):
+    """Join the 24 monthly precipitation / temperature tables on NHDPlusID (one row per catchment)."""
+    import pandas as pd
+    import pyogrio
+
+    have = {name for name, _ in pyogrio.list_layers(gdb)}
+    out = None
+    for layer, col in CLIMATE_TABLES.items():
+        if layer not in have:
+            print(f"    WARNING {layer}: not in this geodatabase")
+            continue
+        fields = list(pyogrio.read_info(gdb, layer=layer)["fields"])
+        src = next((f for f in fields if f.lower() in (col.lower(), col.lower().replace("mm", "vmm"))), None)
+        if src is None:
+            print(f"    WARNING {layer}: no field {col}; available: {fields}")
+            continue
+        df = pd.DataFrame(pyogrio.read_dataframe(gdb, layer=layer, columns=["NHDPlusID", src], read_geometry=False))
+        df = df.rename(columns={src: col}).drop_duplicates("NHDPlusID")
+        out = df if out is None else out.merge(df, on="NHDPlusID", how="outer")
+    print(f"    read {CLIMATE} ({0 if out is None else len(out):,} rows)")
+    return out if out is not None else pd.DataFrame(columns=["NHDPlusID", *CLIMATE_TABLES.values()])
+
+
 def extract_layers(gdb: Path, out_dir: Path, huc4: str, bbox=None, mask=None) -> None:
     import pandas as pd
 
@@ -244,12 +286,16 @@ def extract_layers(gdb: Path, out_dir: Path, huc4: str, bbox=None, mask=None) ->
         if spatial and mask is not None:
             df = df[df.intersects(mask.to_crs(df.crs).union_all())]
         frames[layer] = df
+    frames[CLIMATE] = read_climate(gdb)
 
-    if bbox is not None or mask is not None:  # keep only tables tied to kept reaches
+    if bbox is not None or mask is not None:  # keep only tables tied to kept reaches / catchments
         ids = set(frames["NHDFlowline"]["NHDPlusID"])
         flow = frames["NHDPlusFlow"]
         frames["NHDPlusFlow"] = flow[flow["FromNHDPID"].isin(ids) | flow["ToNHDPID"].isin(ids)]
         for t in ("NHDPlusFlowlineVAA", "NHDPlusEROMMA", "NHDPlusDivFracMP"):
+            frames[t] = frames[t][frames[t]["NHDPlusID"].isin(ids)]
+        ids |= set(frames["NHDPlusCatchment"]["NHDPlusID"])
+        for t in ("NHDPlusIncrROMA", CLIMATE):
             frames[t] = frames[t][frames[t]["NHDPlusID"].isin(ids)]
 
     for layer, ftypes in (("NHDFlowline", FLOWLINE_FTYPES), ("NHDWaterbody", WATERBODY_FTYPES)):
@@ -257,7 +303,7 @@ def extract_layers(gdb: Path, out_dir: Path, huc4: str, bbox=None, mask=None) ->
             frames[layer]["ftype_name"] = frames[layer]["FType"].map(ftypes)
 
     erom = frames["NHDPlusEROMMA"]
-    for c in ("QAMA", "VAMA"):
+    for c in ("QAMA", "VAMA", "QIncrAMA", "QEMA", "VEMA"):
         if c in erom:
             erom[c] = erom[c].where(erom[c] > -9000)  # -9998 / -9999 = not computed
 
@@ -268,6 +314,9 @@ def extract_layers(gdb: Path, out_dir: Path, huc4: str, bbox=None, mask=None) ->
     vaa = frames["NHDPlusFlowlineVAA"]
     if "StreamOrde" in vaa:  # -9 = no stream order assigned (e.g. coastline reaches)
         vaa["StreamOrde"] = pd.to_numeric(vaa["StreamOrde"]).where(lambda s: s >= 0).astype("Int64")
+    for c in ("MaxElevSmo", "MinElevSmo", "Slope", "SlopeLenKm"):  # -9998 = not computed
+        if c in vaa:
+            vaa[c] = pd.to_numeric(vaa[c]).where(lambda s: s > -9000)
 
     for layer, df in frames.items():
         df = df.copy()
@@ -286,7 +335,8 @@ def merge_outputs(out_root: Path, hucs: list[str]) -> None:
 
     merged = out_root / "merged"
     merged.mkdir(parents=True, exist_ok=True)
-    for layer, (_, spatial) in LAYERS.items():
+    for layer in OUTPUTS:
+        spatial = LAYERS.get(layer, (None, False))[1]
         paths = [out_root / h / f"{layer}.parquet" for h in hucs]
         paths = [p for p in paths if p.exists()]
         if not paths:
@@ -355,7 +405,7 @@ def main() -> int:
     for h in hucs:
         print(f"[{h}]")
         layer_dir = args.out / h
-        if not args.force and all((layer_dir / f"{l}.parquet").exists() for l in LAYERS):
+        if not args.force and all((layer_dir / f"{l}.parquet").exists() for l in OUTPUTS):
             print("  layers already extracted (use --force to redo)")
             continue
         zp = download(session, zip_url(h), zips / f"NHDPLUS_H_{h}_HU4_GDB.zip")
