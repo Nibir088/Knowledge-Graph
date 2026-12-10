@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 LABELS = {"huc4": "HUC4", "huc8": "HUC8", "huc10": "HUC10", "huc12": "HUC12", "cafo": "CAFO",
-          "sewage": "SewagePlant", "water_right": "WaterRight", "waterbody": "Waterbody", "reach": "Reach", "junction": "Junction"}
+          "sewage": "SewagePlant", "water_right": "WaterRight", "waterbody": "Waterbody", "snotel_station": "SNOTELStation", "reach": "Reach", "junction": "Junction"}
 ARRAY_DELIM = ";"
 
 
@@ -274,6 +274,58 @@ RETURN CASE WHEN c.precip_mm_yr < 300 THEN '< 300 mm' WHEN c.precip_mm_yr < 500 
        CASE WHEN c.Slope < 0.005 THEN 'flat (< 0.5%)' ELSE 'sloped' END AS stream_slope,
        f.IRR_Method AS method, count(*) AS fields, round(sum(f.Acres)) AS acres
 ORDER BY rain, stream_slope, acres DESC;
+
+// 13. Water right chain for one field: which diversion points serve it, by water right number
+MATCH (dp:DiversionPoint)-[:UNDER_RIGHT]->(w:WaterRight)-[:USED_ON]->(p:PlaceOfUse)-[cv:COVERS]->(f:Field {id: $field})
+RETURN w.WRNUM AS water_right, dp.TYPE AS source_type, dp.SOURCE AS source, dp.CFS AS cfs, dp.PRIORITY AS priority,
+       p.RECORD_ID AS place_of_use, cv.share AS share_of_field_in_place_of_use
+ORDER BY priority;
+
+// 14. Share of irrigated acres reached by a water right (place of use) and by the canal network, per year
+MATCH (f:Field {LU_Group: 'Active IR'})
+OPTIONAL MATCH (p:PlaceOfUse)-[:COVERS]->(f)
+OPTIONAL MATCH (d:DeliveryArea)-[:COVERS]->(f)
+WITH f.year AS year, f, count(p) > 0 AS has_pou, count(d) > 0 AS has_network
+RETURN year, round(sum(f.Acres)) AS irrigated_acres,
+       round(100.0 * sum(CASE WHEN has_pou THEN f.Acres ELSE 0 END) / sum(f.Acres), 1) AS pct_in_place_of_use,
+       round(100.0 * sum(CASE WHEN has_network THEN f.Acres ELSE 0 END) / sum(f.Acres), 1) AS pct_in_delivery_area
+ORDER BY year;
+
+// 15. Canal path from a diversion point to the fields it reaches
+MATCH (dp:DiversionPoint {id: $diversion_point})-[:DIVERTS_INTO]->(n0:NetworkNode)
+MATCH path = (n0)-[:FLOWS_TO*0..200]->(n:NetworkNode)-[:DELIVERS_TO]->(d:DeliveryArea)-[:COVERS]->(f:Field {year: $year})
+RETURN d.DistributionSystem AS system, length(path) AS canal_links, count(DISTINCT f) AS fields,
+       round(sum(f.Acres)) AS acres
+ORDER BY canal_links;
+
+// 16. Wet vs dry years: fallow share of fields by the field's catchment precipitation that year
+MATCH (c:Catchment)-[:CONTAINS]->(f:Field)
+WITH f, c[('ppt_mm_' + toString(f.year))] AS ppt WHERE ppt IS NOT NULL
+RETURN f.year AS year, CASE WHEN ppt < 300 THEN '< 300 mm' WHEN ppt < 500 THEN '300-500 mm' ELSE '>= 500 mm' END AS ppt,
+       count(*) AS fields, round(100.0 * sum(CASE WHEN f.CropGroup = 'Fallow/Idle' THEN 1 ELSE 0 END) / count(*), 1) AS pct_fallow
+ORDER BY year, ppt;
+
+// 17. Snowpack per HUC8: mean 1 April snow water equivalent as % of the station median, per water year
+MATCH (h:HUC8)-[:CONTAINS]->(:HUC12)-[:CONTAINS]->(:Catchment)-[:CONTAINS]->(s:SNOTELStation)
+WHERE s.swe_apr1_median_in > 0
+UNWIND [2021, 2022, 2023, 2024, 2025] AS y
+WITH h, y, s[('swe_apr1_in_' + toString(y))] AS swe, s.swe_apr1_median_in AS med WHERE swe IS NOT NULL
+RETURN h.huc8 AS huc8, h.name AS basin, y AS water_year, count(*) AS stations, round(100.0 * avg(swe / med)) AS pct_of_median
+ORDER BY huc8, water_year;
+
+// 18. Reservoirs: 1 April storage as % of average and of capacity, with the lake they measure
+MATCH (r:ReservoirStation)-[m:MEASURES]->(w:Waterbody)
+UNWIND [2021, 2022, 2023, 2024, 2025] AS y
+WITH r, w, m, y, r[('storage_mar_acft_' + toString(y))] AS st WHERE st IS NOT NULL
+RETURN r.name AS reservoir, w.id AS waterbody, m.match AS link, y AS water_year, st AS storage_acft,
+       round(100.0 * st / r.storage_mar_avg_acft) AS pct_of_average, round(100.0 * st / r.capacity) AS pct_of_capacity
+ORDER BY reservoir, water_year;
+
+// 19. Gauged flow against the NHDPlus modelled mean flow of the same stream
+MATCH (g:StreamGauge)-[m:MEASURES]->(l:Flowline)
+RETURN g.monitoring_location_name AS gauge, l.GNIS_Name AS stream, m.da_ratio AS drainage_ratio,
+       g.mean_cfs_2021 AS cfs_2021, g.mean_cfs_2023 AS cfs_2023, g.mean_cfs_2025 AS cfs_2025, round(l.QAMA) AS nhd_mean_cfs
+ORDER BY gauge;
 """
 
 if __name__ == "__main__":

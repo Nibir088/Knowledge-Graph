@@ -1,11 +1,15 @@
 requests
 tqdm
-pyyaml
+numpy
 pandas
-openpyxl
 geopandas
 shapely>=2
 pyogrio
 pyarrow
+pyproj
 rasterio
-networkx        # optional: kgdata.graph_io.to_networkx
+folium                # map_utah_simple.py
+# optional, by script:
+# earthengine-api     field_pixels.py aef, download_water_supply.py precip
+# geotessera>=0.11    field_pixels.py tessera (Python >= 3.12)
+# pystac-client planetary-computer   field_pixels.py naip

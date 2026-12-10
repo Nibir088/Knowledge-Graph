@@ -78,7 +78,7 @@ ZIP_RE = re.compile(r"NHDPLUS_H_(\d{4})_HU4_GDB\.zip$")
 # layer -> (fields to keep, has geometry)
 LAYERS: dict[str, tuple[list[str], bool]] = {
     "NHDFlowline": (
-        ["NHDPlusID", "Permanent_Identifier", "FType", "FCode", "LengthKM",
+        ["NHDPlusID", "Permanent_Identifier", "GNIS_Name", "FType", "FCode", "LengthKM",
          "WBArea_Permanent_Identifier", "FDate"],
         True,
     ),
@@ -90,7 +90,7 @@ LAYERS: dict[str, tuple[list[str], bool]] = {
     "NHDPlusIncrROMA": (["NHDPlusID", "RunOffMA"], False),
     "NHDPlusCatchment": (["NHDPlusID", "AreaSqKm"], True),
     "NHDWaterbody": (
-        ["Permanent_Identifier", "NHDPlusID", "FType", "FCode", "AreaSqKm", "FDate"],
+        ["Permanent_Identifier", "NHDPlusID", "GNIS_Name", "FType", "FCode", "AreaSqKm", "FDate"],
         True,
     ),
     "NHDPlusSink": (
@@ -146,6 +146,14 @@ def list_available(session: requests.Session) -> dict[str, int]:
             token = root.findtext("s3:NextContinuationToken", namespaces=ns)
         else:
             return dict(sorted(out.items()))
+
+
+def up_to_date(layer_dir: Path) -> bool:
+    """Every output exists and holds every column asked for now (an older extraction is redone)."""
+    import pyarrow.parquet as pq
+    if not all((layer_dir / f"{l}.parquet").exists() for l in OUTPUTS):
+        return False
+    return all(set(cols) <= set(pq.read_schema(layer_dir / f"{l}.parquet").names) for l, (cols, _) in LAYERS.items())
 
 
 def zip_url(huc4: str) -> str:
@@ -405,7 +413,7 @@ def main() -> int:
     for h in hucs:
         print(f"[{h}]")
         layer_dir = args.out / h
-        if not args.force and all((layer_dir / f"{l}.parquet").exists() for l in OUTPUTS):
+        if not args.force and up_to_date(layer_dir):
             print("  layers already extracted (use --force to redo)")
             continue
         zp = download(session, zip_url(h), zips / f"NHDPLUS_H_{h}_HU4_GDB.zip")
