@@ -9,7 +9,10 @@ pyarrow
 pyproj
 rasterio
 folium                # map_utah_simple.py
+torch                 # agkg (prediction framework)
 # optional, by script:
 # earthengine-api     field_pixels.py aef, download_water_supply.py precip
 # geotessera>=0.11    field_pixels.py tessera (Python >= 3.12)
 # pystac-client planetary-computer   field_pixels.py naip
+# anthropic           agkg LLM steps (llm-plan, llm-propose, scenario --text, explain)
+# lightgbm matplotlib agkg flat baseline (else an MLP), agkg figures

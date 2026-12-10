@@ -43,6 +43,9 @@ python scripts/export_neo4j.py --graph graph_UT_state
 python scripts/map_utah_simple.py --graph graph_UT_state --huc12 160202020503
 ```
 
+Prediction on top of the graph (fallow / irrigation method / crop group with a check-asking agent):
+`python -m agkg all --graph graph_UT_state`; see `agkg/README.md`.
+
 Pilot (4 HUC8s around Utah Lake): `--huc 16020201 16020202 16020203 16020204 --out graph_UT_simple`.
 Every download resumes; `download_nhdplus_hr.py` re-extracts a HUC4 whose files lack a column it now asks for.
 
