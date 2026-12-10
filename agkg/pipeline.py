@@ -388,6 +388,91 @@ def step_predict(w: Work, ablations=True, only=None):
     w.p("predictions/names.json").write_text(json.dumps({t: s.tms[t].names for t in w.tasks}))
 
 
+def step_diagnose(w: Work):
+    """What each check is worth, read from the trained update model (no agent needed).
+
+    Per task and split (all fields, and the uncertain fields the agent acts on): base, all checks, each check
+    alone (base + that check) and all but one. Accuracy, log-loss, flips and how many flips are right.
+    Log-loss moves even when accuracy does not: a check can carry information without changing the argmax.
+    Writes results/diagnose.md and results/diagnose.csv.
+    """
+    from .agent.env import uncertain
+    from .eval import metrics as M
+    f, s = w.fields, w.system()
+    probs, obs = base_probs(w), w.observed
+    rows, lines = [], ["# Diagnose: value of each check (update model)", "",
+                       f"run settings: `{json.dumps(w.settings)}`", "",
+                       "alone = base + that check only; drop = all checks except that one. "
+                       "d_acc / d_ll are against base (alone) or against all checks (drop); "
+                       "log-loss lower = better. flips = predictions changed vs base; right = now correct, wrong = was correct before (the rest were wrong both times).", ""]
+    for t in w.tasks:
+        tm = s.tms[t]
+        y = f[f"label_{t}"].values
+        ph = s.phis(t, probs, obs)
+        names, K = tm.names, len(tm.names)
+        unc = uncertain(tm.base)
+        lines += [f"## {t}", ""]
+        for sp in ("train", "val", "test_time", "test_space"):
+            sel = (f["split"].values == sp) & (y >= 0)
+            if obs is not None:
+                sel &= ~obs
+            for sub, extra in (("all", None), ("uncertain", unc)):
+                m = sel & extra if extra is not None else sel
+                j = np.flatnonzero(m)
+                if len(j) == 0:
+                    continue
+                with torch.no_grad():
+                    B = torch.tensor(tm.base[j], dtype=torch.float32)
+                    ck, cp = tm.model.parts([torch.tensor(p[j], dtype=torch.float32) for p in ph])
+                    run = lambda mask: torch.softmax(tm.model.combine(B, ck, cp, mask), -1).numpy()
+                    ones = torch.ones(len(j), K)
+                    P0, PA = run(torch.zeros(len(j), K)), run(ones)
+                yy, b0 = y[j], P0.argmax(1)
+
+                def rec(kind, name, P):
+                    fl = P.argmax(1) != b0
+                    rows.append({"task": t, "split": sp, "subset": sub, "kind": kind, "check": name, "n": len(j),
+                                 "accuracy": M.accuracy(yy, P), "log_loss": M.log_loss(yy, P),
+                                 "flips": int(fl.sum()), "flips_right": int((fl & (P.argmax(1) == yy)).sum()),
+                                 "flips_wrong": int((fl & (b0 == yy)).sum())})
+                rec("base", "-", P0)
+                rec("all", "-", PA)
+                for k, n in enumerate(names):
+                    one = torch.zeros(len(j), K); one[:, k] = 1
+                    rec("alone", n, run(one))
+                    drop = ones.clone(); drop[:, k] = 0
+                    rec("drop", n, run(drop))
+                if sub == "all":
+                    C = P0.shape[1]
+                    rc = lambda P: [((P.argmax(1) == c) & (yy == c)).sum() / max((yy == c).sum(), 1) for c in range(C)]
+                    cls = TASKS[t].classes
+                    lines += [f"recall per class, {sp}: " + "; ".join(
+                        f"{cls[c]} (n={int((yy == c).sum()):,}) {a:.2f} -> {b:.2f}"
+                        for c, (a, b) in enumerate(zip(rc(P0), rc(PA)))), ""]
+        d = pd.DataFrame([r for r in rows if r["task"] == t])
+        for (sp, sub), g in d.groupby(["split", "subset"], sort=False):
+            b = g[g["kind"] == "base"].iloc[0]
+            a = g[g["kind"] == "all"].iloc[0]
+            lines += [f"### {sp}, {sub} fields (n = {int(b['n']):,})", "",
+                      f"base: accuracy {b['accuracy']:.3f}, log-loss {b['log_loss']:.3f}; "
+                      f"all checks: accuracy {a['accuracy']:.3f}, log-loss {a['log_loss']:.3f}, "
+                      f"flips {a['flips']:,} ({a['flips_right']:,} right, {a['flips_wrong']:,} wrong)", "",
+                      "| check | alone d_acc | alone d_ll | alone flips (right / wrong) | drop d_acc | drop d_ll |",
+                      "|---|---:|---:|---:|---:|---:|"]
+            al = g[g["kind"] == "alone"].set_index("check")
+            dr = g[g["kind"] == "drop"].set_index("check")
+            for n in al.sort_values("log_loss").index:
+                x, z = al.loc[n], dr.loc[n]
+                lines.append(f"| {n} | {x['accuracy'] - b['accuracy']:+.3f} | {x['log_loss'] - b['log_loss']:+.4f} | "
+                             f"{x['flips']:,} ({x['flips_right']:,} / {x['flips_wrong']:,}) | "
+                             f"{z['accuracy'] - a['accuracy']:+.3f} | {z['log_loss'] - a['log_loss']:+.4f} |")
+            lines.append("")
+        log(f"[diagnose {t}] done")
+    pd.DataFrame(rows).to_csv(w.p("results/diagnose.csv"), index=False)
+    w.p("results/diagnose.md").write_text("\n".join(lines) + "\n")
+    log(f"[diagnose] {w.p('results/diagnose.md')}")
+
+
 def step_evaluate(w: Work, splits=("val", "test_time", "test_space")):
     from .agent.env import check_costs
     from .eval import metrics as M

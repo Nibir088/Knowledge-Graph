@@ -79,7 +79,8 @@ python -m agkg explain --graph graph_UT_state                 # --no-llm: templa
 | agent | λ grid on validation (greedy); then imitation of a beam-search oracle (width 5, budget 6) with DAgger; then PPO | `models/agent_<task>.pkl`, `results/lambda_curve_<task>.csv` |
 | predict | every method through the outer loop; ablations (no loop, no guard, minus each check family) | `predictions/<method>.npz` |
 | baselines | last year's label, flat model (LightGBM or MLP) on embeddings + all checks, Correct & Smooth, R-GCN | `predictions/bl_<name>.npz` |
-| evaluate | accuracy, macro-F1, balanced accuracy, log-loss, ECE, flip precision, checks and cost per field; conflict / dry / wet subsets; bootstrap CIs over HUC8s | `results/metrics.csv`, `results/report.md` (+ figure if matplotlib) |
+| evaluate | accuracy, macro-F1, balanced accuracy, log-loss, ECE, flip precision, checks and cost per field; conflict / dry / wet / no_history / changed / unchanged subsets; bootstrap CIs over HUC8s | `results/metrics.csv`, `results/report.md` (+ figure if matplotlib) |
+| diagnose | after `update`: each check alone and all-but-one, per split, all and uncertain fields (accuracy, log-loss, flips right / wrong); recall per class base -> all checks | `results/diagnose.md`, `results/diagnose.csv` |
 | faithfulness | deletion test, planted effect, aggregate attribution | `results/faithfulness.md` |
 | backtest | year t water on year t−1 fields vs what happened in t | `results/backtest.md` |
 | scenario | edit supply → rebuild indices (downstream reservoirs, basin) → recompute checks → rerun → report flips | `results/scenario_<name>.md` / `.parquet` |

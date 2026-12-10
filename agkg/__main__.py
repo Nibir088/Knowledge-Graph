@@ -13,7 +13,7 @@ from . import pipeline as P
 
 CORE = ["prepare", "coverage", "checks", "base", "update", "agent", "predict", "baselines", "evaluate",
         "faithfulness", "backtest"]
-STEPS = CORE + ["scenario", "explain", "llm-plan", "llm-propose"]
+STEPS = CORE + ["diagnose", "scenario", "explain", "llm-plan", "llm-propose"]
 
 
 def main(argv=None):
@@ -78,6 +78,8 @@ def main(argv=None):
             run_baselines(w, a.baselines, log=P.log)
         elif step == "evaluate":
             P.step_evaluate(w)
+        elif step == "diagnose":
+            P.step_diagnose(w)
         elif step == "faithfulness":
             from .eval.faithfulness import run_faithfulness
             run_faithfulness(w, log=P.log)
