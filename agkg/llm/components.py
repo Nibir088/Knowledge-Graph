@@ -221,6 +221,8 @@ def explain(w, n=20, use_llm=True, split="test_time", log=print):
     rng = np.random.default_rng(0)
     lines = [f"# Explanations ({method}; pushes are exact logit contributions toward the predicted class)", ""]
     schema = obj({"explanation": {"type": "string"}})
+    if not (w.fields["split"].values == split).any():
+        split = "test_space"      # no test_time rows when the run has no temporal information
     for t in attr:
         flipped = (masks[t].sum(1) > 0) & (w.fields["split"].values == split) & \
                   (probs[t].argmax(1) != w.base(t).argmax(1))
