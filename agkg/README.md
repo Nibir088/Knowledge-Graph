@@ -42,7 +42,17 @@ field-years (stable hash) have observed labels. Neighbour and same-water-right c
 of predictions, Correct & Smooth uses them, and evaluation scores only the other half. Without it the run is
 inductive: no same-year label of another field is ever read.
 
-LLM steps (optional, `pip install anthropic`, then `ant auth login` or `ANTHROPIC_API_KEY`):
+LLM steps (optional): a local open-weight Qwen model, no paid API. Serve it on a GPU node with any
+OpenAI-compatible server, then point agkg at it:
+
+```bash
+vllm serve <Qwen model folder or HF id> --port 8000          # on a GPU node (pip install vllm)
+export AGKG_LLM_URL=http://<gpu node>:8000/v1                 # default http://localhost:8000/v1
+export AGKG_LLM_MODEL=<name the server lists>                 # default: the first model it serves
+```
+
+Ollama works the same way (`AGKG_LLM_URL=http://localhost:11434/v1`). `AGKG_LLM_THINK=1` lets the model think
+before answering (slower). Answers are JSON constrained by a schema; one retry if a reply does not parse.
 
 ```bash
 python -m agkg llm-plan --graph graph_UT_state --n 200        # LLM planner baseline vs greedy / PPO

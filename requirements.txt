@@ -14,5 +14,5 @@ torch                 # agkg (prediction framework)
 # earthengine-api     field_pixels.py aef, download_water_supply.py precip
 # geotessera>=0.11    field_pixels.py tessera (Python >= 3.12)
 # pystac-client planetary-computer   field_pixels.py naip
-# anthropic           agkg LLM steps (llm-plan, llm-propose, scenario --text, explain)
+# (agkg LLM steps need no package: a local Qwen model behind vLLM / Ollama, see agkg/llm/client.py)
 # lightgbm matplotlib agkg flat baseline (else an MLP), agkg figures

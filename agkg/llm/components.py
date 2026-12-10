@@ -1,9 +1,9 @@
 """The four LLM components of the plan.
 
-planner     baseline acquisition policy: Claude sees each field's state (task, current probabilities, the checks
+planner     baseline acquisition policy: the LLM sees each field's state (task, current probabilities, the checks
             asked so far with their answers, costs, budget) and picks the next check or STOP. Run on a sample of
             uncertain test fields; compared with greedy / PPO on the same fields (results/llm_planner.md)
-propose     check proposals: Claude reads the graph schema and the current check library and proposes new checks
+propose     check proposals: the LLM reads the graph schema and the current check library and proposes new checks
             as Cypher queries for the Neo4j export, with a hypothesis and a cost tier. Written for review, never
             executed (results/proposed_checks.md / .json)
 scenario    natural language -> scenario spec (scenario/scenarios.py), then run it
