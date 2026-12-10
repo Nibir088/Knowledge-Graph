@@ -13,7 +13,7 @@ from . import pipeline as P
 
 CORE = ["prepare", "coverage", "checks", "base", "update", "agent", "predict", "baselines", "evaluate",
         "faithfulness", "backtest"]
-STEPS = CORE + ["diagnose", "scenario", "explain", "llm-plan", "llm-propose"]
+STEPS = CORE + ["diagnose", "spatial", "scenario", "explain", "llm-plan", "llm-propose"]
 
 
 def main(argv=None):
@@ -80,6 +80,9 @@ def main(argv=None):
             P.step_evaluate(w)
         elif step == "diagnose":
             P.step_diagnose(w)
+        elif step == "spatial":
+            from .eval.spatial import run_spatial
+            run_spatial(w, log=P.log)
         elif step == "faithfulness":
             from .eval.faithfulness import run_faithfulness
             run_faithfulness(w, log=P.log)
