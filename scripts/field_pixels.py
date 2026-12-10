@@ -2,7 +2,7 @@
 """Every-pixel features for the agricultural fields of a Utah graph: AlphaEarth, TESSERA and NAIP.
 
     python scripts/field_pixels.py aef     --graph graph_UT_state --ee-project <your-gcp-project>
-    python scripts/field_pixels.py tessera --graph graph_UT_state --raw-dir $R/tessera
+    python scripts/field_pixels.py tessera --graph graph_UT_state
     python scripts/field_pixels.py naip    --graph graph_UT_state
     add --plan to any of them to print what would be fetched (no download), --huc12 <prefixes> for a small area,
     --years to pick survey years (default: every year in the graph).
@@ -17,11 +17,13 @@ SOURCES
            in square blocks on the dataset's own UTM 12N 10 m grid (EPSG:32612; fields west of 114 W lie
            in UTM 11 and are resampled to that grid, nearest neighbour). Field year = embedding year.
            Needs: pip install earthengine-api; earthengine authenticate; a Cloud project registered for EE.
-  tessera  TESSERA v1.1 (geotessera): 128 values (T000..T127) per 10 m pixel, one 0.1-degree tile per year,
-           each in its own UTM zone. Only pixels whose centre lies in the tile's own 0.1-degree cell are
-           kept, so neighbouring tiles never give the same ground twice. Tiles not published for a year are
-           listed in the summary. Raw tiles (about 130 MB each) are deleted after use unless --keep-raw.
-           Needs: pip install geotessera (Python >= 3.12).
+  tessera  TESSERA v1.1 complete global run ("dclimate"), read from its Zarr store with geotessera
+           GeoTesseraZarr (the NPY tiles cover only a small test run). 128 values (T000..T127) per 10 m
+           pixel on the native UTM grid, read per 0.1-degree cell and year. Only pixels whose centre lies in
+           the cell are kept, so neighbouring cells never give the same ground twice. Water (NaN scale) and
+           no-data pixels are dropped. tessera_tiles.parquet lists each cell: ok / no data in store / error.
+           Nothing is downloaded to disk unless --raw-dir is given (then it is the Zarr chunk cache).
+           Needs: pip install "geotessera>=0.11" (Python >= 3.12).
   naip     NAIP 0.6 m aerial imagery (Microsoft Planetary Computer, collection naip, Utah items). One
            GeoTIFF per field: its bounding box + --buffer-m metres, 5 bands uint8 = R, G, B, NIR, mask
            (255 = pixel centre inside the field). Utah was flown in 2021 and 2024 (--naip-years).
@@ -231,6 +233,16 @@ def tile_centres(fields_ll: gpd.GeoDataFrame) -> set[tuple[float, float]]:
     return out
 
 
+class _Dequant:
+    """values[r, c, :] for pixel_table: int8 embeddings times the per-pixel scale, only for the pixels asked."""
+    def __init__(self, emb, scales):
+        self.emb, self.scales = emb, scales
+
+    def __getitem__(self, idx):
+        r, c, _ = idx
+        return self.emb[r, c, :].astype("float32") * self.scales[r, c, None]
+
+
 def run_tessera(args, fields: gpd.GeoDataFrame, out_dir: Path) -> None:
     years = sorted(int(y) for y in fields["year"].unique())
     fl = fields.to_crs(4326)
@@ -238,64 +250,74 @@ def run_tessera(args, fields: gpd.GeoDataFrame, out_dir: Path) -> None:
     if args.plan:
         for y in years:
             log(f"tessera {y}: {int((fl['year'] == y).sum()):,} fields, {len(need[y]):,} tiles "
-                f"(about {len(need[y]) * 0.13:.0f} GB to download, deleted after use)")
+                f"(about {len(need[y]) * 0.12:.0f} GB read, nothing kept but the field pixels)")
         return
-    from geotessera import GeoTessera
-    from geotessera.registry import EMBEDDINGS_DIR_NAME, tile_to_embedding_paths
-    from pyproj import Transformer
+    from geotessera.store import GeoTesseraZarr
+    from pyproj import CRS, Transformer
 
-    raw = Path(args.raw_dir)
-    raw.mkdir(parents=True, exist_ok=True)
-    gt = GeoTessera(embeddings_dir=raw, bbox=tuple(fl.total_bounds))
-    avail = {(int(y), round(lo, 2), round(la, 2)) for y, lo, la in gt.registry.get_available_embeddings()}
-    lock = threading.Lock()
-    missing_all = []
+    gz = GeoTesseraZarr(cache_dir=args.raw_dir) if args.raw_dir else GeoTesseraZarr()
+    log(f"tessera store {gz.url}: years {gz.years}")
+    for z in sorted({int(math.floor((lon + 180) / 6)) + 1 for y in years for lon, _ in need[y]}):
+        gz.open_zone(zone=z)  # open once, before the threads share it
+    idx_path = out_dir / "tessera_tiles.parquet"
+    old = pd.read_parquet(idx_path) if idx_path.exists() else pd.DataFrame(
+        columns=["year", "tile_lon", "tile_lat", "status", "n_pixels"])
+    rows = []
     for y in years:
         fy = fl[fl["year"] == y].reset_index(drop=True)
+        tiles = sorted(need[y])
+        if y not in gz.years:
+            log(f"tessera {y}: year not in the store ({gz.years}); {len(fy):,} fields skipped")
+            rows += [(y, lo, la, "year not published", 0) for lo, la in tiles]
+            continue
         tree = shapely.STRtree(fy.geometry.values)
         d = out_dir / "tessera" / f"year={y}"
         d.mkdir(parents=True, exist_ok=True)
-        tiles = sorted(need[y])
-        missing = [t for t in tiles if (y, *t) not in avail]
-        missing_all += [(y, *t) for t in missing]
-        todo = [t for t in tiles if (y, *t) in avail and not (d / f"tile_{t[0]:.2f}_{t[1]:.2f}.parquet").exists()]
+        todo = [t for t in tiles if not (d / f"tile_{t[0]:.2f}_{t[1]:.2f}.parquet").exists()]
         if args.limit:
             todo = todo[:args.limit]
-        log(f"tessera {y}: {len(fy):,} fields, {len(tiles):,} tiles, {len(missing):,} not published, "
-            f"{len(todo):,} to fetch")
+        log(f"tessera {y}: {len(fy):,} fields, {len(tiles):,} tiles, {len(todo):,} to read")
 
         def one(t):
             lon, lat = t
-            emb, crs, transform = retry(lambda: gt.fetch_embedding(lon, lat, y), what=f"tessera {y} {lon},{lat}")
+            emb, scales, transform, crs = retry(
+                lambda: gz.read_region_quantized((lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05), y),
+                what=f"tessera {y} {lon},{lat}")
             cell = shapely.box(lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05)
+            crs = CRS.from_user_input(crs)
             local = fy.iloc[tree.query(cell, predicate="intersects")].to_crs(crs)
-            epsg = crs.to_epsg() or 0
             back = Transformer.from_crs(crs, 4326, always_xy=True)
 
             def keep(x, yy):  # pixel centre inside this tile's own 0.1-degree cell
                 lo, la = back.transform(x, yy)
                 return (lo >= lon - 0.05) & (lo < lon + 0.05) & (la >= lat - 0.05) & (la < lat + 0.05)
 
-            valid = np.isfinite(emb).all(axis=-1) & (np.abs(emb).sum(axis=-1) > 0)
+            valid = np.isfinite(scales) & (emb != 0).any(axis=-1)  # NaN scale = water, inf = no data
             names = [f"T{i:03d}" for i in range(emb.shape[-1])]
-            tab = pixel_table(local, emb, valid, transform, epsg, names, args.dtype, keep=keep)
+            tab = pixel_table(local, _Dequant(emb, scales), valid, transform, crs.to_epsg() or 0, names,
+                              args.dtype, keep=keep)
             pq.write_table(tab, d / f"tile_{lon:.2f}_{lat:.2f}.parquet", compression="zstd")
-            if not args.keep_raw:
-                for p in tile_to_embedding_paths(lon, lat, y):
-                    with lock:
-                        (raw / EMBEDDINGS_DIR_NAME / p).unlink(missing_ok=True)
-            return tab.num_rows
+            return tab.num_rows, ("ok" if valid.any() else "no data in store")
 
         done = px = 0
         with ThreadPoolExecutor(args.workers) as ex:
-            for fut in as_completed([ex.submit(one, t) for t in todo]):
-                px += fut.result()
+            futs = {ex.submit(one, t): t for t in todo}
+            for fut in as_completed(futs):
+                lo, la = futs[fut]
+                try:
+                    n, status = fut.result()
+                except Exception as e:  # not written, so the next run tries it again
+                    n, status = 0, f"error: {str(e)[:200]}"
+                    log(f"tessera {y} {lo},{la}: {status}")
+                rows.append((y, lo, la, status, n))
+                px += n
                 done += 1
                 if done % 50 == 0 or done == len(todo):
                     log(f"tessera {y}: {done:,}/{len(todo):,} tiles, {px:,} pixels")
-    pd.DataFrame(missing_all, columns=["year", "tile_lon", "tile_lat"]).to_parquet(
-        out_dir / "tessera_missing_tiles.parquet", index=False)
-    write_summary(out_dir, "tessera", fields, years)
+    new = pd.DataFrame(rows, columns=["year", "tile_lon", "tile_lat", "status", "n_pixels"])
+    pd.concat([old, new]).drop_duplicates(["year", "tile_lon", "tile_lat"], keep="last").to_parquet(
+        idx_path, index=False)
+    write_summary(out_dir, "tessera", fields, [y for y in years if y in gz.years])
 
 
 # --------------------------------------------------------------------------------------------- NAIP
@@ -459,16 +481,13 @@ def main() -> int:
     ap.add_argument("--dtype", default="float16", choices=["float16", "float32"], help="embedding value type")
     ap.add_argument("--ee-project", help="aef: Google Cloud project registered for Earth Engine")
     ap.add_argument("--block-px", type=int, default=384, help="aef: block size in pixels (384 -> 38 MB per request)")
-    ap.add_argument("--raw-dir", help="tessera: folder for downloaded tiles")
-    ap.add_argument("--keep-raw", action="store_true", help="tessera: keep downloaded tiles")
+    ap.add_argument("--raw-dir", help="tessera: optional Zarr chunk cache folder")
     ap.add_argument("--naip-years", nargs="+", type=int, default=[2021, 2024], help="naip: flown years")
     ap.add_argument("--match", choices=["exact", "nearest"], default="exact", help="naip: field year -> NAIP year")
     ap.add_argument("--buffer-m", type=float, default=10.0, help="naip: metres added around the field box")
     args = ap.parse_args()
     if args.source == "aef" and not args.plan and not args.ee_project:
         ap.error("aef needs --ee-project")
-    if args.source == "tessera" and not args.plan and not args.raw_dir:
-        ap.error("tessera needs --raw-dir")
     out_dir = args.out or args.graph / "features"
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()

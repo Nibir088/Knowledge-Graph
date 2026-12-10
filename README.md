@@ -301,7 +301,7 @@ every survey year in a graph. A pixel belongs to a field when its centre lies in
 | Source | Pixel | Values | Years | Output (in `<graph>/features/`) |
 |---|---|---|---|---|
 | `aef` AlphaEarth (Earth Engine `GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL`) | 10 m | A00..A63 | field year | `aef/year=<y>/block_*.parquet`: field, x, y, epsg, A00..A63 |
-| `tessera` TESSERA v1.1 (geotessera) | 10 m | T000..T127 | field year | `tessera/year=<y>/tile_*.parquet`: field, x, y, epsg, T000..T127 |
+| `tessera` TESSERA v1.1 full run (geotessera Zarr store) | 10 m | T000..T127 | field year | `tessera/year=<y>/tile_*.parquet`: field, x, y, epsg, T000..T127 |
 | `naip` NAIP (Planetary Computer) | 0.6 m | R, G, B, NIR, mask | 2021, 2024 | `naip/<naip_year>/<year>/<OBJECTID//1000>/<OBJECTID>.tif` + `naip/index_<naip_year>.parquet` |
 
 `<source>_fields_<year>.parquet` counts pixels per field (0 = no pixel centre inside the field). Runs resume.
@@ -312,7 +312,7 @@ earthengine authenticate
 python scripts/field_pixels.py aef --graph graph_UT_state --plan                    # counts and sizes, no download
 python scripts/field_pixels.py aef --graph graph_UT_state --huc12 160202020503 --ee-project <project>   # small test
 python scripts/field_pixels.py aef --graph graph_UT_state --ee-project <project> --workers 16
-python scripts/field_pixels.py tessera --graph graph_UT_state --raw-dir $R/tessera
+python scripts/field_pixels.py tessera --graph graph_UT_state
 python scripts/field_pixels.py naip --graph graph_UT_state            # --match nearest: 2022/2023/2025 fields get the nearest NAIP year
 ```
 Read one source as a table: `pyarrow.dataset.dataset("graph_UT_state/features/aef", partitioning="hive")`.
