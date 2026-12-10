@@ -408,8 +408,13 @@ def step_evaluate(w: Work, splits=("val", "test_time", "test_space")):
         cost = check_costs(names[t]).numpy()
         allc = preds.get("all_checks", {}).get(f"probs_{t}")
         conflict = (allc.argmax(1) != base[f"probs_{t}"].argmax(1)) if allc is not None else np.zeros(len(f), bool)
+        # where last year's label does not answer: no previous label, or the label changed
+        prev = f["prev_id"].map(f.set_index("id")[f"label_{t}"]).fillna(-1).astype(int).values
+        no_hist, changed = prev < 0, (prev >= 0) & (prev != y)
+        subsets = (("all", None), ("conflict", conflict), ("dry", cond == "dry"), ("wet", cond == "wet"),
+                   ("no_history", no_hist), ("changed", changed), ("unchanged", (prev >= 0) & (prev == y)))
         for sp in splits:
-            for sub, extra in (("all", None), ("conflict", conflict), ("dry", cond == "dry"), ("wet", cond == "wet")):
+            for sub, extra in subsets:
                 m = (f["split"].values == sp) & (y >= 0)
                 if obs is not None:
                     m &= ~obs
@@ -441,16 +446,16 @@ def step_evaluate(w: Work, splits=("val", "test_time", "test_space")):
             y = f[f"label_{t}"].values
             m = (f["split"].values == sp) & (y >= 0) & (~obs if obs is not None else True)
             lines.append("")
-            for other in ("base", "all_checks", "all_checks_gated", "greedy"):
+            for other in ("base", "all_checks", "all_checks_gated", "greedy", "bl_last_year"):
                 if other in preds and other != main and main in preds:
                     d, lo, hi = M.bootstrap_diff(y[m], preds[main][f"probs_{t}"][m], preds[other][f"probs_{t}"][m],
                                                  f["huc8"].fillna("?").values[m])
                     lines.append(f"- {main} - {other}: accuracy {d:+.3f} (95% CI over HUC8s {lo:+.3f} to {hi:+.3f})")
-            for sub in ("conflict", "dry", "wet"):
+            for sub in ("conflict", "dry", "wet", "no_history", "changed", "unchanged"):
                 rr = res[(res["task"] == t) & (res["split"] == sp) & (res["subset"] == sub)]
                 if len(rr):
                     acc = ", ".join(f"{a} {b:.3f}" for a, b in rr.set_index("method")["accuracy"].items()
-                                    if a in ("base", "all_checks", "all_checks_gated", "greedy", main))
+                                    if a in ("base", "all_checks", "all_checks_gated", "greedy", main, "bl_last_year"))
                     lines.append(f"- {sub} (n = {int(rr['n'].iloc[0]):,}): {acc}")
             lines.append("")
         cv = w.p(f"results/lambda_curve_{t}.csv")
