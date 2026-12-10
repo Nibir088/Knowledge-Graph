@@ -86,7 +86,7 @@ def precip_pct(ctx, task):
 
 # ---------------------------------------------------------------------------------------- history
 @check("last_label", ALL, 1, "cat", "Field -> PREVIOUS_YEAR (iou >= 0.9)",
-       "the field's label last year (true label: allowed)", per_task=True)
+       "the field's label last year (true label: allowed)", per_task=True, temporal=True)
 def last_label(ctx, task):
     f = ctx.fields
     lab = f.set_index("id")[f"label_{task}"]
@@ -98,7 +98,7 @@ def last_label(ctx, task):
 
 
 @check("fallow_last_dry", ("fallow",), 2, "cat", "PREVIOUS_YEAR* joined to the basin supply index",
-       "was the field fallow in its driest earlier year (lowest basin supply index)")
+       "was the field fallow in its driest earlier year (lowest basin supply index)", temporal=True)
 def fallow_last_dry(ctx, task):
     f = ctx.fields
     si = ctx.ny("huc8:" + f["huc8"].fillna(""), "supply_index_apr1")
@@ -161,14 +161,16 @@ def neighbour_pred(ctx, task, probs, observed=None):
 
 
 @check("same_right_pred", ("fallow",), 3, "vec", "serves <- DiversionPoint -> serves (water right / delivery area)",
-       "mean predicted class distribution of the other fields sharing a water right or delivery area", dynamic=True)
+       "mean predicted class distribution of the other fields sharing a water right or delivery area this year",
+       dynamic=True)
 def same_right_pred(ctx, task, probs, observed=None):
     P = _source(probs, task, ctx, observed, task)
     f = ctx.fields
     row = pd.Series(np.arange(len(f)), index=f["id"].values)
     g = ctx.groups[ctx.groups["id"].isin(row.index)]
     r = row.loc[g["id"]].values
-    codes, gi = np.unique(g["group"].values, return_inverse=True)
+    key = g["group"].astype(str).values + "|" + f["year"].values[r].astype(str)   # same year only
+    codes, gi = np.unique(key, return_inverse=True)
     S = np.zeros((len(codes), P.shape[1]))
     np.add.at(S, gi, P[r])
     N = np.bincount(gi, minlength=len(codes)).astype(float)

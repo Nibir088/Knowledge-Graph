@@ -28,6 +28,9 @@ def main(argv=None):
     ap.add_argument("--observed", type=float, metavar="FRAC",
                     help="network with missing labels: this share of field-years has observed labels that the "
                          "neighbour checks read; evaluation uses the rest (default: inductive, no labels read)")
+    ap.add_argument("--temporal", choices=["on", "off"],
+                    help="off = no temporal information: split by HUC8 only (all years in each region) and no "
+                         "check, edge or baseline that reads another year of a field. Use its own --work folder")
     ap.add_argument("--gate", choices=["uncertain", "all"],
                     help="fields the agent acts on: base p0 uncertain (default, as planned) or all")
     ap.add_argument("--embedding", choices=["both", "aef", "tessera"], default="both", help="base model input (ablation)")
@@ -48,6 +51,8 @@ def main(argv=None):
         w.set(tasks=a.tasks)
     if a.gate:
         w.set(gate=a.gate)
+    if a.temporal:
+        w.set(temporal=a.temporal == "on")
     if a.observed is not None:
         w.set(observed_frac=a.observed or None)
     steps = CORE if "all" in a.steps else a.steps

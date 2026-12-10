@@ -37,6 +37,12 @@ Options: `--tasks fallow irrigation`, `--test-huc8 …`/`--val-huc8 …` (defaul
 every check on those same fields), `--budget 6`, `--rl-iters 40`, `--max-episodes 50000`, `--embedding aef|tessera` (base-model ablation; use a
 separate `--work` folder), `--no-ablations`, `--work <folder>`.
 
+**No temporal information:** `--temporal off` splits by HUC8 only (train / val / test basins, all years in
+each) and leaves out everything that reads another year of a field: last year's label, fallow history,
+previous_year links in R-GCN, the last-year baseline and the backtest. Use its own `--work` folder.
+
+Step-by-step run and code-review order: `GUIDE.md`.
+
 **Network with missing labels:** `--observed 0.5` with `prepare` (or any later step) stores the setting: half the
 field-years (stable hash) have observed labels. Neighbour and same-water-right checks read those labels instead
 of predictions, Correct & Smooth uses them, and evaluation scores only the other half. Without it the run is

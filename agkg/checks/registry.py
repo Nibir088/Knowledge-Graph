@@ -4,6 +4,7 @@ kind      num  (binned by quantiles on training rows), cat (categories), vec (a 
                linearly: the dynamic neighbour / cross-task checks)
 tier      cost tier: 1 attribute lookup, 2 one or two hops, 3 traversal or neighbour predictions
 dynamic   value depends on current predictions (recomputed in the outer loop); otherwise cached once
+temporal  reads another year of the field (history); left out when the run is --temporal off
 missing_is_answer  "missing" is itself an answer (e.g. no serving water right found); such checks are not
                dropped by the missing-rate rule
 """
@@ -28,6 +29,7 @@ class Check:
     missing_is_answer: bool = False
     per_task: bool = False      # value differs by task (e.g. last year's label)
     source_task: str | None = None  # vec checks: whose predictions they read (None = the task itself)
+    temporal: bool = False      # reads the field's other years (previous_year history)
 
 
 def check(name, tasks, tier, kind, path, doc, **kw):

@@ -20,6 +20,9 @@ from ..scenario.propagate import SUPPLY_CHECKS, _spec, recompute
 
 
 def run_backtest(w, method=MAIN, log=print):
+    if not w.temporal:
+        log("[backtest] skipped: it replays year t on year t-1 fields (temporal); the run is --temporal off")
+        return pd.DataFrame()
     if not w.p(f"predictions/{method}.npz").exists():
         method = "greedy"
     f = w.fields

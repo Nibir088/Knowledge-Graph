@@ -1,7 +1,8 @@
 """The field-year table every step reads: one row per agricultural field and survey year.
 
 columns: id, year, OBJECTID, Acres, lon, lat, catchment, huc12, huc8, huc6, prev_id, prev_iou,
-         label_<task> (class index, -1 = no label), raw label columns, split
+         label_<task> (class index, -1 = no label), raw label columns, huc8_role, split
+         (split by years x HUC8s; with --temporal off the pipeline uses split_space instead)
 """
 from __future__ import annotations
 
@@ -28,5 +29,7 @@ def build_fields(kg: KG, test_huc8=None, val_huc8=None) -> pd.DataFrame:
     f["prev_iou"] = f["id"].map(py["iou"])
     for name, t in TASKS.items():
         f[f"label_{name}"] = t.label(f[t.column])
-    f["split"] = assign(f, huc8_roles(f["huc8"].dropna(), test_huc8, val_huc8))
+    roles = huc8_roles(f["huc8"].dropna(), test_huc8, val_huc8)
+    f["huc8_role"] = f["huc8"].map(roles).fillna("train")
+    f["split"] = assign(f, roles)
     return f

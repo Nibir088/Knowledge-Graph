@@ -5,8 +5,8 @@
                 boosting (LightGBM) if installed, else an MLP
   cs            Correct & Smooth (Huang et al. 2021) on ADJACENT_TO from p0; labelled nodes = training rows
                 (inductive) or the observed labels (network with missing labels)
-  rgcn          relational GCN, plain torch: ADJACENT_TO, PREVIOUS_YEAR (earlier year only), shared water right /
-                delivery area (mean over the group). Inputs: embeddings + static checks; loss on training rows
+  rgcn          relational GCN, plain torch: ADJACENT_TO, PREVIOUS_YEAR (earlier year only; not with --temporal
+                off), shared water right / delivery area this year (mean over the group). Inputs: embeddings + static checks; loss on training rows
 Base, all-checks, random and fixed order come from `predict`; the LLM planner from `llm`.
 """
 from __future__ import annotations
@@ -158,13 +158,15 @@ def relations(w):
     n = len(f)
     row = pd.Series(np.arange(n), index=f["id"].values)
     A = [_mean_op(ctx.adj_i, ctx.adj_j, n)]
-    pv = f["prev_id"].map(row)
-    ok = pv.notna().values
-    a, b = np.flatnonzero(ok), pv[ok].astype(int).values
-    A += [_mean_op(a, b, n)]          # a field reads its earlier year only (no future imagery)
+    if w.temporal:
+        pv = f["prev_id"].map(row)
+        ok = pv.notna().values
+        a, b = np.flatnonzero(ok), pv[ok].astype(int).values
+        A += [_mean_op(a, b, n)]      # a field reads its earlier year only (no future imagery)
     g = ctx.groups[ctx.groups["id"].isin(row.index)]
     if len(g):
-        A.append(_group_op(row.loc[g["id"]].values, g["group"].values, n))
+        r = row.loc[g["id"]].values
+        A.append(_group_op(r, g["group"].astype(str).values + "|" + f["year"].values[r].astype(str), n))  # same year
     return A
 
 
@@ -213,6 +215,9 @@ def run_baselines(w, which=("last_year", "flat", "cs", "rgcn"), log=print):
     obs = w.observed
     labelled = obs if obs is not None else (f["split"].values == "train")
     out = {}
+    if not w.temporal and "last_year" in which:
+        log("[baselines] last_year skipped (--temporal off)")
+        which = [x for x in which if x != "last_year"]
     for name in which:
         probs, masks = {}, {}
         for t in w.tasks:

@@ -70,8 +70,17 @@ class Work:
     @property
     def fields(self) -> pd.DataFrame:
         if "fields" not in self._c:
-            self._c["fields"] = pd.read_parquet(self.need("fields.parquet", "prepare"))
+            f = pd.read_parquet(self.need("fields.parquet", "prepare"))
+            if not self.temporal:
+                from .eval.splits import split_space
+                f["split"] = split_space(f).values
+            self._c["fields"] = f
         return self._c["fields"]
+
+    @property
+    def temporal(self) -> bool:
+        """False = no temporal information: space-only split, no check / edge / baseline reading other years."""
+        return self.settings.get("temporal", True)
 
     @property
     def tasks(self) -> list[str]:
@@ -107,7 +116,11 @@ class Work:
         return self._c["checks"]
 
     def meta(self):
-        return json.loads(self.need("checks_meta.json", "checks").read_text())
+        from .checks.registry import REGISTRY
+        m = json.loads(self.need("checks_meta.json", "checks").read_text())
+        if not self.temporal:
+            m = {t: [n for n in v if not REGISTRY[n].temporal] for t, v in m.items()}
+        return m
 
     def base(self, task):
         return np.load(self.need(f"base_logits_{task}.npy", "base"))
@@ -337,6 +350,8 @@ def method_specs(w: Work, ablations=True) -> list[dict]:
         specs.append(dict(name=f"{main}_no_loop", pol=main, gate=g, rounds=1))
         specs.append(dict(name=f"{main}_no_guard", pol=main, gate=g, rounds=3, guard=False))
         for fam in FAMILIES:
+            if fam == "history" and not w.temporal:
+                continue
             specs.append(dict(name=f"{main}_minus_{fam}", pol=main, gate=g, rounds=3, without=fam))
     return specs
 
