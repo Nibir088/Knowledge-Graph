@@ -2,6 +2,7 @@
 """Yearly water supply for Utah: precipitation grids, SNOTEL snow, reservoir storage, USGS streamflow.
 
     python scripts/download_water_supply.py precip    --out $R/supply --ee-project <your-gcp-project>
+    python scripts/download_water_supply.py climate   --out $R/supply --ee-project <your-gcp-project>
     python scripts/download_water_supply.py snotel    --out $R/supply
     python scripts/download_water_supply.py reservoir --out $R/supply
     python scripts/download_water_supply.py usgs      --out $R/supply
@@ -17,6 +18,12 @@ SOURCES AND OUTPUT (<out>/...)
                precip/<dataset>_cal_<y>.tif   sum of 1 Jan - 31 Dec y
                precip/<dataset>_wy_<y>.tif    sum of 1 Oct y-1 - 30 Sep y
              precip/<dataset>_days.json: number of images in each sum (365/366 = complete year).
+  climate    Earth Engine, gridMET daily (IDAHO_EPSCOR/GRIDMET, ~4 km), growing season 1 Apr - 30 Sep of year y:
+               climate/gridmet_tmean_gs_<y>.tif   mean daily mean temperature, (tmmx + tmmn) / 2, deg C
+               climate/gridmet_eto_gs_<y>.tif     sum of grass reference evapotranspiration (eto), mm
+               climate/gridmet_ppt_gs_<y>.tif     sum of precipitation (pr), mm
+             climate/gridmet_days.json: number of daily images in each (183 = complete season).
+             Same grid as precip. Attached to the graph by scripts/attach_yearly.py (Catchment).
   snotel     NRCS AWDB REST API, SNOTEL stations in Utah (network SNTL), daily snow water equivalent (WTEQ,
              inches) and accumulated precipitation (PREC, inches):
                snotel_stations.parquet  raw station metadata (stationTriplet, name, elevation ft, lat/lon, huc)
@@ -130,6 +137,56 @@ def run_precip(args) -> None:
             days[f"{period}_{y}"] = n
             days_path.write_text(json.dumps(days, indent=1, sort_keys=True))
             log(f"precip {period} {y}: {n} images -> {p.name}")
+
+
+# --------------------------------------------------------------------------------------------- climate
+def run_climate(args) -> None:
+    """growing-season (Apr-Sep) temperature, reference ET and precipitation per year from gridMET."""
+    import ee
+    import pyproj
+
+    d = args.out / "climate"
+    d.mkdir(parents=True, exist_ok=True)
+    ee.Initialize(project=args.ee_project, opt_url="https://earthengine-highvolume.googleapis.com")
+    col = ee.ImageCollection("IDAHO_EPSCOR/GRIDMET")
+    proj = col.first().select("pr").projection().getInfo()
+    crs, (a, b, c, dd, e, f) = proj.get("crs") or proj.get("wkt"), proj["transform"]
+    tr = pyproj.Transformer.from_crs(4326, pyproj.CRS.from_user_input(crs), always_xy=True)
+    X, Y = tr.transform(*np.meshgrid(np.linspace(UTAH_BBOX[0], UTAH_BBOX[2], 50), np.linspace(UTAH_BBOX[1], UTAH_BBOX[3], 50)))
+    c0, c1 = int(np.floor((X.min() - c) / a)) - 1, int(np.ceil((X.max() - c) / a)) + 1
+    r0, r1 = int(np.floor((Y.max() - f) / e)) - 1, int(np.ceil((Y.min() - f) / e)) + 1
+    grid = {"dimensions": {"width": c1 - c0, "height": r1 - r0},
+            "affineTransform": {"scaleX": a, "shearX": b, "translateX": c + c0 * a,
+                                "shearY": dd, "scaleY": e, "translateY": f + r0 * e}}
+    grid["crsCode" if crs.upper().startswith("EPSG:") else "crsWkt"] = crs
+    days_path = d / "gridmet_days.json"
+    days = json.loads(days_path.read_text()) if days_path.exists() else {}
+    for y in args.years:
+        sel = col.filterDate(f"{y}-04-01", f"{y}-10-01")
+        n = int(sel.size().getInfo())
+        if n == 0:
+            log(f"climate {y}: no images yet")
+            continue
+        exprs = {"tmean_gs": sel.map(lambda im: im.select("tmmx").add(im.select("tmmn")).divide(2).subtract(273.15)).mean(),
+                 "eto_gs": sel.select("eto").sum(), "ppt_gs": sel.select("pr").sum()}
+        for var, img in exprs.items():
+            p = d / f"gridmet_{var}_{y}.tif"
+            if p.exists():
+                continue
+            req = {"expression": img.toFloat().rename(var), "fileFormat": "GEO_TIFF", "grid": grid}
+            for k in range(6):
+                try:
+                    data = ee.data.computePixels(req)
+                    break
+                except Exception as ex:  # quota / transient
+                    if k == 5:
+                        raise
+                    log(f"retry {k + 1}/5 ({var} {y}): {str(ex)[:200]}")
+                    time.sleep(min(120, 5 * 2 ** k))
+            p.write_bytes(data)
+            log(f"climate {var} {y}: {n} days -> {p.name}")
+        days[str(y)] = n
+        days_path.write_text(json.dumps(days, indent=1, sort_keys=True))
 
 
 # --------------------------------------------------------------------------------------------- NRCS AWDB
@@ -278,19 +335,19 @@ def run_usgs(args) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("source", choices=["precip", "snotel", "reservoir", "usgs", "all"])
+    ap.add_argument("source", choices=["precip", "climate", "snotel", "reservoir", "usgs", "all"])
     ap.add_argument("--out", type=Path, required=True, help="e.g. $R/supply")
     ap.add_argument("--years", nargs="+", type=int, default=[2021, 2022, 2023, 2024, 2025])
     ap.add_argument("--ee-project", help="precip: Google Cloud project registered for Earth Engine")
     ap.add_argument("--dataset", choices=sorted(PRECIP), default="gridmet", help="precip grid (default gridmet)")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    todo = ["precip", "snotel", "reservoir", "usgs"] if args.source == "all" else [args.source]
-    if "precip" in todo and not args.ee_project:
-        ap.error("precip needs --ee-project")
+    todo = ["precip", "climate", "snotel", "reservoir", "usgs"] if args.source == "all" else [args.source]
+    if ("precip" in todo or "climate" in todo) and not args.ee_project:
+        ap.error("precip and climate need --ee-project")
     t0 = time.time()
     for s in todo:
-        {"precip": run_precip, "snotel": run_snotel, "reservoir": run_reservoir, "usgs": run_usgs}[s](args)
+        {"precip": run_precip, "climate": run_climate, "snotel": run_snotel, "reservoir": run_reservoir, "usgs": run_usgs}[s](args)
     log(f"done in {time.time() - t0:.0f} s")
     return 0
 

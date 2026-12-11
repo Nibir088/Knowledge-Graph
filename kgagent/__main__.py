@@ -14,6 +14,8 @@ steps
              and test (network.py)
   label      which test fields should a person label so the graph fixes the most predictions? simulation with
              budgets (--budgets) and pick strategies (label.py)
+  rank       active learning for fallow + irrigation: a ranker learned by simulation on the training regions orders
+             every test field by how much its label would help the others; top k labelled, gain measured (rank.py)
   netcheck   is the network correct? water links (place of use, water right, diversion point, delivery) per label,
              no model (netcheck.py)
 
@@ -27,7 +29,7 @@ import time
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m kgagent", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test", "map", "netcheck", "netfeat", "network", "label"])
+    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test", "map", "netcheck", "netfeat", "network", "label", "rank"])
     ap.add_argument("--pred", help="kgclassify output folder (oof step)")
     ap.add_argument("--work", required=True, help="output folder")
     ap.add_argument("--folds", type=int, default=5)
@@ -48,8 +50,13 @@ def main(argv=None):
     ap.add_argument("--huc8", help="map: region = HUC8 code")
     ap.add_argument("--county", help="map: region = county name")
     ap.add_argument("--basin", help="map: region = basin name")
-    ap.add_argument("--budgets", type=float, nargs="+", default=[0.01, 0.02, 0.05, 0.1, 0.2],
-                    help="label: shares of test field-years to label (default 0.01 0.02 0.05 0.1 0.2)")
+    ap.add_argument("--budgets", type=float, nargs="+",
+                    help="label / rank: shares of test field-years to label (default label 0.01 0.02 0.05 0.1 0.2; "
+                         "rank 0.01 0.02 0.05)")
+    ap.add_argument("--iters", type=int, default=2, help="rank: ranker rounds (1: random simulated labels; 2: + the "
+                                                         "ranker's own picks)")
+    ap.add_argument("--groups", nargs="*", default=["supply_year", "climate", "season"],
+                    help="rank: netfeat groups used as inputs (default supply_year climate season)")
     ap.add_argument("--strategies", nargs="+", help="label: pick strategies (default: all, see label.py)")
     ap.add_argument("--evidence", nargs="+", choices=["plain", "matched"], default=["plain", "matched"],
                     help="label: what D reads from labelled partners (default both, to compare)")
@@ -83,7 +90,10 @@ def main(argv=None):
             run_network(a.work, a.model, a.device)
         elif s == "label":
             from .label import run_label
-            run_label(a.work, a.budgets, a.strategies, a.rounds, a.device, a.evidence, a.facts)
+            run_label(a.work, a.budgets or [0.01, 0.02, 0.05, 0.1, 0.2], a.strategies, a.rounds, a.device, a.evidence, a.facts)
+        elif s == "rank":
+            from .rank import run_rank
+            run_rank(a.work, a.budgets or [0.01, 0.02, 0.05], a.iters, a.groups, a.device)
         elif s == "netcheck":
             from .netcheck import run_netcheck
             run_netcheck(a.work)

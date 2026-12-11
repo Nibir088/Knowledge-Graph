@@ -28,6 +28,7 @@ pip install -r requirements.txt
 | | `map_utah_simple.py` | `<graph>/map_<huc12>.html` |
 | | `field_pixels.py` | `<graph>/features/`: AlphaEarth, TESSERA, NAIP per field pixel |
 | | `field_season.py` | `<graph>/features/season_fields_<y>.parquet`: monthly ET (OpenET) and NDVI (Sentinel-2) per field-year |
+| | `attach_yearly.py` | adds to an existing graph: Catchment growing-season temperature, reference ET, precipitation per year; Field monthly ET and NDVI |
 
 Whole state:
 
@@ -139,7 +140,17 @@ python scripts/field_season.py --graph graph_UT_state --ee-project <project> --w
 ```
 
 Output `<graph>/features/season/year=<y>/*.parquet` (per batch, a stopped run continues) and
-`season_fields_<y>.parquet` (field, et_m04..et_m10, ndvi_m04..ndvi_m10). `kgagent netfeat` uses them as group `season`.
+`season_fields_<y>.parquet` (field, et_m04..et_m10, ndvi_m04..ndvi_m10).
+
+## Yearly values into the graph (`attach_yearly.py`)
+
+```bash
+python scripts/download_water_supply.py climate --out $R/supply --ee-project <project>   # gridMET Apr-Sep
+python scripts/attach_yearly.py --graph graph_UT_state --supply $R/supply --season graph_UT_state/features
+```
+
+Catchment + `tmean_gs_c_<y>`, `eto_gs_mm_<y>`, `ppt_gs_mm_<y>`; Field + `et_m04..et_m10`, `ndvi_m04..ndvi_m10`.
+`kgagent netfeat` reads them from the graph (groups `climate`, `season`).
 
 ## Pilot numbers
 
