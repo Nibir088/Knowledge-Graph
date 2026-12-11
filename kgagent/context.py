@@ -1,4 +1,5 @@
-"""Spatial and network context of each field-year, read from the graph. No labels are read here.
+"""Graph lookups for a list of field-years: partners (adjacent, HUC12, place of use, delivery area) and facts.
+No labels are read here.
 
 Spatial (from the AlphaEarth predictions of OTHER fields of the same year; the field itself is left out)
   adjacent     mean predicted probabilities of the fields sharing a boundary (adjacent_to), + how many

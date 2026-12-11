@@ -1,0 +1,41 @@
+"""python -m kgagent STEP --pred KGCLASSIFY_FOLDER --work FOLDER
+
+Improving AlphaEarth predictions with the network, inside the TRAINING data (inference on new data comes later).
+
+steps
+  oof        out-of-fold AlphaEarth predictions for every training field-year (oof.py)
+  baselines  what the network statistics can add: neighbour vote, one model per block of statistics (baselines.py)
+
+example
+  python -m kgagent oof baselines --pred graph_UT_state/splits/huc8/aef_mlp --work graph_UT_state/splits/huc8/agent
+"""
+import argparse
+import time
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m kgagent", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("steps", nargs="+", choices=["oof", "baselines"])
+    ap.add_argument("--pred", help="kgclassify output folder (oof step)")
+    ap.add_argument("--work", required=True, help="output folder")
+    ap.add_argument("--folds", type=int, default=5)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--embeddings", help="table with aef_00..aef_63 per id, as for kgclassify")
+    ap.add_argument("--device", help="cuda | cpu (default: cuda when available)")
+    a = ap.parse_args(argv)
+    for s in a.steps:
+        t = time.time()
+        if s == "oof":
+            if not a.pred:
+                ap.error("oof needs --pred")
+            from .oof import run_oof
+            run_oof(a.pred, a.work, a.folds, a.seed, a.embeddings, a.device)
+        elif s == "baselines":
+            from .baselines import run_baselines
+            run_baselines(a.work, a.device)
+        print(f"=== {s} done in {time.time() - t:.0f} s")
+
+
+if __name__ == "__main__":
+    main()
