@@ -35,27 +35,43 @@ SPLITS = ("train", "val", "test")
 
 
 # ------------------------------------------------------------------ features
-def aef_means(graph: Path, ids: set, log=print) -> pd.DataFrame:
+def _file_sums(p: Path):
+    """Per-field pixel sums and counts of one file, computed in Arrow (multi-threaded, no pandas copy)."""
+    names = pq.read_schema(p).names
+    cols = sorted(c for c in names if c.startswith("A") and c[1:].isdigit())
+    t = pq.read_table(p, columns=["field"] + cols)
+    if t.num_rows == 0:
+        return None
+    t = t.set_column(0, "field", t.column("field").cast("string"))
+    for c in cols:
+        t = t.set_column(t.schema.get_field_index(c), c, t.column(c).cast("float64"))
+    g = t.group_by("field").aggregate([(c, "sum") for c in cols] + [(cols[0], "count")])
+    return g.to_pandas().set_index("field")
+
+
+def aef_means(graph: Path, ids: set, threads=16, log=print) -> pd.DataFrame:
+    """Mean of A00..A63 over each field-year's pixels. Files are read in parallel threads; only the field and
+    A00..A63 columns are read; sums and counts are added across files (a field can span several files)."""
+    from concurrent.futures import ThreadPoolExecutor
     parts = sorted((graph / "features" / "aef").glob("year=*/*.parquet"))
     if not parts:
         raise SystemExit(f"no AlphaEarth pixels under {graph}/features/aef")
-    acc = []
-    for i, p in enumerate(parts):
-        t = pq.read_table(p).to_pandas()
-        t = t[t["field"].astype(str).isin(ids)]
-        if t.empty:
-            continue
-        cols = sorted(c for c in t.columns if c.startswith("A") and c[1:].isdigit())
-        g = t[cols].astype("float64").groupby(t["field"].astype(str))
-        s = g.sum()
-        s["n_pixels"] = g.size()
-        acc.append(s)
-        if (i + 1) % 200 == 0:
-            log(f"[features] {i + 1:,} / {len(parts):,} files")
-    s = pd.concat(acc).groupby(level=0).sum()      # a field can span several files: add up, then divide
-    n = s.pop("n_pixels")
-    out = pd.DataFrame((s.values / n.values[:, None]).astype("float32"), columns=s.columns, index=s.index)
-    out["n_pixels"] = n.astype("int64")
+    acc, total = [], None
+    with ThreadPoolExecutor(threads) as ex:
+        for i, s in enumerate(ex.map(_file_sums, parts)):
+            if s is not None:
+                acc.append(s)
+            if len(acc) >= 500:                    # fold in batches so memory stays small
+                total = pd.concat(([total] if total is not None else []) + acc).groupby(level=0).sum()
+                acc = []
+            if (i + 1) % 1000 == 0:
+                log(f"[features] {i + 1:,} / {len(parts):,} files")
+    total = pd.concat(([total] if total is not None else []) + acc).groupby(level=0).sum()
+    total = total[total.index.isin(ids)]
+    n = total.pop(total.columns[-1])               # the pixel count column
+    cols = [c[:-4] for c in total.columns]         # "A00_sum" -> "A00"
+    out = pd.DataFrame((total.values / n.values[:, None]).astype("float32"), columns=cols, index=total.index)
+    out["n_pixels"] = n.astype("int64").values
     return out.rename_axis("id").reset_index()
 
 
@@ -73,7 +89,7 @@ def features(graph: Path, split: pd.DataFrame, out: Path, emb_file=None, log=pri
     if cache.exists():
         log(f"[features] cached {cache}")
         return pd.read_parquet(cache)
-    e = aef_means(graph, set(split["id"]), log)
+    e = aef_means(graph, set(split["id"]), log=log)
     e.to_parquet(cache, index=False)
     log(f"[features] {len(e):,} field-years with pixels -> {cache}")
     return e
