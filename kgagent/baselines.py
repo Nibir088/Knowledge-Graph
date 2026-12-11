@@ -1,14 +1,18 @@
 """Step 2b: how much can the network statistics improve the out-of-fold AlphaEarth predictions, inside TRAINING?
 
-Every number is on training field-years, scored out of fold:
+Every number is on training field-years, scored out of fold (learned on K-1 folds, scored on the held-out fold;
+the same folds as step 1):
   aef               out-of-fold AlphaEarth prediction (step 1)
   vote_adjacent     majority TRUE label of the adjacent training fields (same year); AlphaEarth where none
-  stats:<block>     logistic regression on log p_AlphaEarth + one block of statistics (evidence.py),
-                    fit on K-1 folds, predicting the held-out fold (same folds as step 1)
-  stats:none        the same regression with no block (control: refitting alone)
+  selector          per field, keep AlphaEarth or take vote_adjacent. A logistic regression learns, on the fields
+                    where exactly one of the two is right, which one to trust from: AlphaEarth confidence and margin,
+                    the vote's share and number of neighbours, and the two predicted classes. Vote when p > 0.5.
+  stats:<block>     correction model on log p_AlphaEarth + one block of statistics (evidence.py)
+  stats:none        the same model with no block (control: refitting alone; should be close to aef)
   stats:all         all blocks together
-The regression weights the classes by 1 / train count (balanced), because the main score is macro-F1;
-the control uses the same weighting, so a block's gain = its macro-F1 minus stats:none.
+Correction model (--model): mlp = log p + block -> 64 -> 64 -> classes (ReLU), Adam, early stopping on a random
+10% of the fit rows; lr = logistic regression. No class weighting.
+A block's gain = its macro-F1 minus stats:none.
 writes <work>/baselines.md, baselines.csv
 """
 from __future__ import annotations
@@ -39,41 +43,93 @@ def macro_f1(y, p, C):
     return float(f1s(y, p, C)[present].mean())
 
 
-def fit_lr(X, y, C, l2=1e-4, balanced=True, device="cpu"):
+def _standardise(X):
     mu, sd = X.mean(0), X.std(0) + 1e-6
+    return mu, sd
+
+
+def fit_lr(X, y, C, l2=1e-4, device="cpu"):
+    """Multinomial logistic regression, full batch L-BFGS, no class weighting."""
+    mu, sd = _standardise(X)
     Xt = torch.as_tensor((X - mu) / sd, dtype=torch.float32, device=device)
     yt = torch.as_tensor(y, device=device)
-    w = None
-    if balanced:
-        cnt = np.bincount(y, minlength=C).astype(np.float32)
-        w = torch.as_tensor(cnt.sum() / (C * np.maximum(cnt, 1)), device=device)
     lin = nn.Linear(X.shape[1], C).to(device)
     opt = torch.optim.LBFGS(lin.parameters(), lr=1, max_iter=300, history_size=20, line_search_fn="strong_wolfe")
 
     def step():
         opt.zero_grad()
-        loss = nn.functional.cross_entropy(lin(Xt), yt, weight=w) + l2 * (lin.weight ** 2).sum()
+        loss = nn.functional.cross_entropy(lin(Xt), yt) + l2 * (lin.weight ** 2).sum()
         loss.backward()
         return loss
     opt.step(step)
+    return lambda Z: _apply(lin, Z, mu, sd, device)
 
-    def predict(Z):
+
+def fit_mlp(X, y, C, device="cpu", seed=0, epochs=60, patience=4, batch=8192):
+    """Small MLP, no class weighting; early stopping on a random 10% of the fit rows."""
+    torch.manual_seed(seed)
+    mu, sd = _standardise(X)
+    Xt = torch.as_tensor((X - mu) / sd, dtype=torch.float32, device=device)
+    yt = torch.as_tensor(y, device=device)
+    g = torch.Generator(device=device).manual_seed(seed)
+    perm = torch.randperm(len(Xt), generator=g, device=device)
+    nv = max(1, len(Xt) // 10)
+    vi, ti = perm[:nv], perm[nv:]
+    m = nn.Sequential(nn.Linear(X.shape[1], 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, C)).to(device)
+    opt = torch.optim.Adam(m.parameters(), lr=1e-3)
+    best, state, bad = np.inf, None, 0
+    for _ in range(epochs):
+        m.train()
+        for idx in ti[torch.randperm(len(ti), generator=g, device=device)].split(batch):
+            opt.zero_grad()
+            nn.functional.cross_entropy(m(Xt[idx]), yt[idx]).backward()
+            opt.step()
+        m.eval()
         with torch.no_grad():
-            return torch.softmax(lin(torch.as_tensor((Z - mu) / sd, dtype=torch.float32, device=device)), -1).cpu().numpy()
-    return predict
+            v = float(nn.functional.cross_entropy(m(Xt[vi]), yt[vi]))
+        if v < best - 1e-4:
+            best, state, bad = v, {k: t.detach().clone() for k, t in m.state_dict().items()}, 0
+        else:
+            bad += 1
+            if bad >= patience:
+                break
+    m.load_state_dict(state)
+    m.eval()
+    return lambda Z: _apply(m, Z, mu, sd, device)
 
 
-def run_baselines(work, device=None, log=print):
+def _apply(m, Z, mu, sd, device):
+    with torch.no_grad():
+        out = []
+        for i in range(0, len(Z), 262144):
+            z = torch.as_tensor((Z[i:i + 262144] - mu) / sd, dtype=torch.float32, device=device)
+            out.append(torch.softmax(m(z), -1).cpu().numpy())
+        return np.concatenate(out)
+
+
+def selector_features(P, vote_share, n, vote, C):
+    """What the selector sees for each field."""
+    s = np.sort(P, 1)
+    conf, margin = s[:, -1], s[:, -1] - s[:, -2]
+    top_share = vote_share.max(1)
+    a = np.eye(C, dtype=np.float32)[P.argmax(1)]
+    v = np.eye(C, dtype=np.float32)[vote]
+    return np.c_[conf, margin, top_share, np.log1p(n), P[np.arange(len(P)), vote], a, v].astype(np.float32)
+
+
+def run_baselines(work, model="mlp", device=None, log=print):
     work = Path(work)
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    fit = fit_mlp if model == "mlp" else lambda X, y, C, device: fit_lr(X, y, C, device=device)
     st = json.loads((work / "settings.json").read_text())
     tasks = [p.stem[4:] for p in sorted(work.glob("oof_*.parquet"))]
     L = ["# Inside training: can network statistics improve the out-of-fold AlphaEarth predictions?", "",
-         f"settings: `{json.dumps(st)}`", "",
+         f"settings: `{json.dumps(st)}`; correction model: {model} (no class weighting)", "",
          "All numbers are on TRAINING field-years, out of fold. Labels read: true labels of OTHER training "
-         "field-years of the SAME year only. stats:<block> = balanced logistic regression on log p_AlphaEarth + block; "
-         "gain = macro-F1 minus stats:none. flips = predictions changed vs AlphaEarth (right = now correct, "
-         "wrong = was correct before). coverage = share with at least one labelled partner / with the facts.", ""]
+         "field-years of the SAME year only. selector = per field, AlphaEarth or vote_adjacent (learned which to trust). "
+         "stats:<block> = correction model on log p_AlphaEarth + block; gain = macro-F1 minus stats:none. "
+         "flips = predictions changed vs AlphaEarth (right = now correct, wrong = was correct before). "
+         "coverage = share with at least one labelled partner / with the facts.", ""]
     rows, ctx, facts = [], None, {}
     for t in tasks:
         d = pd.read_parquet(work / f"oof_{t}.parquet")
@@ -106,7 +162,20 @@ def run_baselines(work, device=None, log=print):
 
         score("aef", p0, np.ones(len(y), bool))
         s, n = shares["adjacent"]
-        score("vote_adjacent", np.where(n > 0, s.argmax(1), p0), n > 0)
+        has = n > 0
+        vote = np.where(has, s.argmax(1), p0)
+        score("vote_adjacent", vote, has)
+        # selector: learn when to take the vote instead of AlphaEarth
+        F = selector_features(P, s, n, vote, C)
+        one = ok & has & (vote != p0) & ((vote == y) ^ (p0 == y))      # exactly one of the two is right
+        target = (vote == y).astype(int)
+        take = np.zeros(len(y), bool)
+        for k in np.unique(fold):
+            fr = one & (fold != k)
+            hold = (fold == k) & has & (vote != p0)
+            if fr.sum() > 10 and len(np.unique(target[fr])) == 2 and hold.any():
+                take[hold] = fit_lr(F[fr], target[fr], 2, device=device)(F[hold])[:, 1] > 0.5
+        score("selector", np.where(take, vote, p0), has)
         for name in ["none"] + BLOCKS + ["all"]:
             if name == "none":
                 X, cover = base, np.ones(len(y), bool)
@@ -119,7 +188,7 @@ def run_baselines(work, device=None, log=print):
             Q = np.zeros_like(P)
             for k in np.unique(fold):
                 fit_rows, hold = ok & (fold != k), fold == k
-                Q[hold] = fit_lr(X[fit_rows], y[fit_rows], C, device=device)(X[hold])
+                Q[hold] = fit(X[fit_rows], y[fit_rows], C, device=device)(X[hold])
             score(f"stats:{name}", Q.argmax(1), cover)
         R = pd.DataFrame([r for r in rows if r["task"] == t]).set_index("method")
         ref = R.loc["stats:none", "macro_f1"]
@@ -130,12 +199,14 @@ def run_baselines(work, device=None, log=print):
             g = f"{r['macro_f1'] - ref:+.3f}" if m.startswith("stats:") and m != "stats:none" else ""
             L.append(f"| {m} | {r['accuracy']:.3f} | {r['macro_f1']:.3f} | {g} | {r['flips']:,} ({r['right']:,} / "
                      f"{r['wrong']:,}) | {r['coverage']:.1%} |")
-        L += ["", "F1 per class:", "", "| class | n | aef | vote_adjacent | stats:none | stats:all |", "|---|---:|---:|---:|---:|---:|"]
-        F = {m: f1s(y[ok], res[m][ok], C) for m in ("aef", "vote_adjacent", "stats:none", "stats:all")}
+        cols = ("aef", "vote_adjacent", "selector", "stats:none", "stats:all")
+        L += ["", "F1 per class:", "", "| class | n | " + " | ".join(cols) + " |", "|---|---:|" + "---:|" * len(cols)]
+        Fc = {m: f1s(y[ok], res[m][ok], C) for m in cols}
         for c, name in enumerate(classes):
-            L.append(f"| {name} | {int((y[ok] == c).sum()):,} | " + " | ".join(f"{F[m][c]:.3f}" for m in F) + " |")
+            L.append(f"| {name} | {int((y[ok] == c).sum()):,} | " + " | ".join(f"{Fc[m][c]:.3f}" for m in cols) + " |")
         L.append("")
-        log(f"[baselines {t}] aef macro-F1 {R.loc['aef', 'macro_f1']:.3f}, stats:all {R.loc['stats:all', 'macro_f1']:.3f}")
+        log(f"[baselines {t}] macro-F1: aef {R.loc['aef', 'macro_f1']:.3f}, vote {R.loc['vote_adjacent', 'macro_f1']:.3f}, "
+            f"selector {R.loc['selector', 'macro_f1']:.3f}, stats:none {ref:.3f}, stats:all {R.loc['stats:all', 'macro_f1']:.3f}")
     pd.DataFrame(rows).to_csv(work / "baselines.csv", index=False)
     (work / "baselines.md").write_text("\n".join(L) + "\n")
     log(f"[baselines] {work / 'baselines.md'}")

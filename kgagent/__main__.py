@@ -22,6 +22,7 @@ def main(argv=None):
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--embeddings", help="table with aef_00..aef_63 per id, as for kgclassify")
+    ap.add_argument("--model", choices=["mlp", "lr"], default="mlp", help="baselines: correction model (default mlp)")
     ap.add_argument("--device", help="cuda | cpu (default: cuda when available)")
     a = ap.parse_args(argv)
     for s in a.steps:
@@ -33,7 +34,7 @@ def main(argv=None):
             run_oof(a.pred, a.work, a.folds, a.seed, a.embeddings, a.device)
         elif s == "baselines":
             from .baselines import run_baselines
-            run_baselines(a.work, a.device)
+            run_baselines(a.work, a.model, a.device)
         print(f"=== {s} done in {time.time() - t:.0f} s")
 
 

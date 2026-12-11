@@ -14,5 +14,5 @@ Rules
 | step | file | what | writes |
 |---|---|---|---|
 | oof | `oof.py` | out-of-fold AlphaEarth predictions for every training field-year | `oof_<task>.parquet` |
-| baselines | `baselines.py`, `evidence.py`, `context.py` | network statistics (true labels of other training fields of the same year: adjacent, same place of use, same delivery area, same HUC12; the field's water-right and catchment facts) and what they add: neighbour vote, one model per block, all blocks | `baselines.md`, `baselines.csv` |
+| baselines | `baselines.py`, `evidence.py`, `context.py` | network statistics (true labels of other training fields of the same year: adjacent, same place of use, same delivery area, same HUC12; the field's water-right and catchment facts) and what they add: neighbour vote; selector (per field, AlphaEarth or the vote, learned from confidence and neighbour agreement); correction model per block and all blocks (`--model mlp` or `lr`, no class weighting) | `baselines.md`, `baselines.csv` |
 | agent | (next) | an agent that explores the field's subgraph, collects these statistics and decides keep / change | |
