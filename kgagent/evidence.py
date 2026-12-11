@@ -30,19 +30,16 @@ HOP1 = [b for b in BLOCKS if b not in PREREQ]
 CHAINS = {"adjacency": ["adjacent", "adjacent_2", "adjacent_3"], "water": ["place_of_use", "same_right", "same_source"],
           "area": ["huc12", "huc10"]}
 
-_PARTNERS = {}
-
-
 def partners(ctx: Context):
     """the partner lists of every label block (computed once per Context)."""
-    if id(ctx) not in _PARTNERS:
+    if getattr(ctx, "_partners", None) is None:
         rings = ctx.adjacency_rings(3)
         p = {"adjacent": ("pairs", rings[1]), "adjacent_2": ("pairs", rings[2]), "adjacent_3": ("pairs", rings[3])}
         p.update({k: ("groups", v) for k, v in ctx.groups().items()})
-        _PARTNERS[id(ctx)] = p
+        ctx._partners = p
         print("[evidence] partners per field-year (mean): " +
               ", ".join(f"{k} {(len(v[0]) / ctx.N if t == 'pairs' else 0):.1f}" for k, (t, v) in p.items() if t == "pairs"))
-    return _PARTNERS[id(ctx)]
+    return ctx._partners
 
 
 def label_shares(ctx: Context, y_visible: np.ndarray, C: int) -> dict:
@@ -58,6 +55,30 @@ def label_shares(ctx: Context, y_visible: np.ndarray, C: int) -> dict:
         lab_n = m[:, C] * n                       # labelled partners
         shares = np.where(lab_n[:, None] > 0, m[:, :C] * n[:, None] / np.maximum(lab_n, 1)[:, None], 0.0)
         res[k] = (shares.astype(np.float32), lab_n.astype(np.float32))
+    return res
+
+
+PARTNER_NOTE = {
+    "true": "Partners' labels: TRUE labels of other training field-years of the same year.",
+    "pred": "Partners' labels as at test: a field of fold j reads the PREDICTED class (out-of-fold AlphaEarth) of "
+            "partners in its own fold j, and the TRUE label of partners in the other folds. Folds are split units "
+            "(e.g. HUC8s), so this is the situation of a test field (test neighbours: predictions; training "
+            "neighbours: labels).",
+}
+
+
+def fold_shares(ctx: Context, y: np.ndarray, p0: np.ndarray, fold: np.ndarray, C: int) -> dict:
+    """label_shares as at test: rows of fold j read p0 (predicted class) for partners in fold j and the true label y
+    for partners in other folds. Rows with fold < 0 (not training) are unlabelled partners and get zeros."""
+    res = None
+    for j in np.unique(fold[fold >= 0]):
+        yv = np.where(fold == j, p0, np.where(fold >= 0, y, -1))
+        sh = label_shares(ctx, yv, C)
+        rows = fold == j
+        if res is None:
+            res = {k: (np.zeros_like(a), np.zeros_like(n)) for k, (a, n) in sh.items()}
+        for k, (a, n) in sh.items():
+            res[k][0][rows], res[k][1][rows] = a[rows], n[rows]
     return res
 
 

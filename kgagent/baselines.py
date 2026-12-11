@@ -15,7 +15,8 @@ the same folds as step 1):
 Correction model (--model): mlp = log p + block -> 64 -> 64 -> classes (ReLU), Adam, early stopping on a random
 10% of the fit rows; lr = logistic regression. No class weighting.
 A block's gain = its macro-F1 minus stats:none.
-writes <work>/baselines.md, baselines.csv
+--partners pred: partners' labels as at test (evidence.fold_shares)
+writes <work>/baselines.md, baselines.csv (with --partners pred: baselines_pred.md, baselines_pred.csv)
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ import torch
 import torch.nn as nn
 
 from .context import Context
-from .evidence import BLOCKS, CHAINS, HOP1, block_matrix, label_shares
+from .evidence import BLOCKS, CHAINS, HOP1, PARTNER_NOTE, block_matrix, fold_shares, label_shares
 
 
 def f1s(y, p, C):
@@ -119,14 +120,16 @@ def selector_features(P, vote_share, n, vote, C):
     return np.c_[conf, margin, top_share, np.log1p(n), P[np.arange(len(P)), vote], a, v].astype(np.float32)
 
 
-def run_baselines(work, model="mlp", device=None, log=print):
+def run_baselines(work, model="mlp", device=None, partners="true", log=print):
+    sfx = "" if partners == "true" else f"_{partners}"
     work = Path(work)
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     fit = fit_mlp if model == "mlp" else lambda X, y, C, device: fit_lr(X, y, C, device=device)
     st = json.loads((work / "settings.json").read_text())
     tasks = [p.stem[4:] for p in sorted(work.glob("oof_*.parquet"))]
     L = ["# Inside training: can network statistics improve the out-of-fold AlphaEarth predictions?", "",
-         f"settings: `{json.dumps(st)}`; correction model: {model} (no class weighting)", "",
+         f"settings: `{json.dumps(st)}`; correction model: {model} (no class weighting); partners: {partners}", "",
+         PARTNER_NOTE[partners], "",
          "All numbers are on TRAINING field-years, out of fold. Labels read: true labels of OTHER training "
          "field-years of the SAME year only. selector = per field, AlphaEarth or vote_adjacent (learned which to trust). "
          "stats:<block> = correction model on log p_AlphaEarth + block; gain = macro-F1 minus stats:none. "
@@ -148,8 +151,9 @@ def run_baselines(work, model="mlp", device=None, log=print):
         P = d[pcols].to_numpy(np.float32)
         fold = d["fold"].values
         ok = y >= 0
-        shares = label_shares(ctx, y, C)          # each field sees the other training fields' labels, never its own
         p0 = P.argmax(1)
+        # each field sees the other training fields' labels (or predicted classes), never its own
+        shares = label_shares(ctx, y, C) if partners == "true" else fold_shares(ctx, y, p0, fold, C)
         base = np.log(np.clip(P, 1e-6, 1))
         res = {}
 
@@ -224,6 +228,6 @@ def run_baselines(work, model="mlp", device=None, log=print):
         L.append("")
         log(f"[baselines {t}] macro-F1: aef {R.loc['aef', 'macro_f1']:.3f}, vote {R.loc['vote_adjacent', 'macro_f1']:.3f}, "
             f"selector {R.loc['selector', 'macro_f1']:.3f}, stats:none {ref:.3f}, stats:hop1 {R.loc['stats:hop1', 'macro_f1']:.3f}, stats:all {R.loc['stats:all', 'macro_f1']:.3f}")
-    pd.DataFrame(rows).to_csv(work / "baselines.csv", index=False)
-    (work / "baselines.md").write_text("\n".join(L) + "\n")
-    log(f"[baselines] {work / 'baselines.md'}")
+    pd.DataFrame(rows).to_csv(work / f"baselines{sfx}.csv", index=False)
+    (work / f"baselines{sfx}.md").write_text("\n".join(L) + "\n")
+    log(f"[baselines] {work / f'baselines{sfx}.md'}")

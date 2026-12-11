@@ -27,6 +27,9 @@ def main(argv=None):
     ap.add_argument("--model", choices=["mlp", "lr"], default="mlp", help="baselines: correction model (default mlp)")
     ap.add_argument("--lambdas", type=float, nargs="+", default=[0.0, 0.01, 0.05],
                     help="agent: cost per query (one policy per value)")
+    ap.add_argument("--partners", choices=["true", "pred"], default="true",
+                    help="partners' labels: true = true labels of other training fields; pred = as at test: own-fold "
+                         "partners give their predicted class, other folds their true label (outputs *_pred)")
     ap.add_argument("--rounds", type=int, default=3, help="test: rounds with test partners' predictions")
     ap.add_argument("--device", help="cuda | cpu (default: cuda when available)")
     a = ap.parse_args(argv)
@@ -39,13 +42,13 @@ def main(argv=None):
             run_oof(a.pred, a.work, a.folds, a.seed, a.embeddings, a.device)
         elif s == "baselines":
             from .baselines import run_baselines
-            run_baselines(a.work, a.model, a.device)
+            run_baselines(a.work, a.model, a.device, a.partners)
         elif s == "agent":
             from .agent import run_agent
-            run_agent(a.work, a.lambdas, a.device)
+            run_agent(a.work, a.lambdas, a.device, a.partners)
         elif s == "test":
             from .test import run_test
-            run_test(a.work, a.lambdas, a.rounds, a.device)
+            run_test(a.work, a.lambdas, a.rounds, a.device, a.partners)
         print(f"=== {s} done in {time.time() - t:.0f} s")
 
 

@@ -17,6 +17,8 @@ What a test field may read as "labels" of its partners:
                        The models are NOT retrained for this: they were trained on true labels, and here read
                        predictions. A test field never reads its own label or its own prediction as a partner.
 
+--partners pred: the models are trained with partners' labels as at test (evidence.fold_shares: own-fold partners
+  give their predicted class, other folds their true label), i.e. the way B reads them; outputs get the suffix _pred
 writes <work>/test.md, test.csv, test_<task>.parquet
 """
 from __future__ import annotations
@@ -31,15 +33,17 @@ import torch
 from .agent import BITS, K_BLOCKS, StateBuilder, d_table, rollout, train_D, train_Q, trace_text
 from .baselines import f1s, macro_f1
 from .context import Context
-from .evidence import BLOCKS, block_matrix, label_shares
+from .evidence import BLOCKS, PARTNER_NOTE, block_matrix, fold_shares, label_shares
 
 
-def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, log=print):
+def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, partners="true", log=print):
+    sfx = "" if partners == "true" else f"_{partners}"
     work = Path(work)
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     st = json.loads((work / "settings.json").read_text())
     tasks = [p.stem[4:] for p in sorted(work.glob("oof_*.parquet"))]
-    L = ["# The agent on the TEST split", "", f"settings: `{json.dumps(st)}`; lambdas {list(lambdas)}; rounds {rounds}", "",
+    L = ["# The agent on the TEST split", "", f"settings: `{json.dumps(st)}`; lambdas {list(lambdas)}; rounds {rounds}; partners in training: {partners}", "",
+         "Training: " + PARTNER_NOTE[partners], "",
          "Models trained on all training field-years; scored on test field-years. "
          "A = partners' labels from training fields only (test partners unlabelled). "
          "B = training partners' labels + test partners' predicted class in place of a label "
@@ -74,13 +78,17 @@ def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, log=print):
         ok = y[rte] >= 0
         yt = y[rte]
 
-        def blocks_for(y_vis):
-            sh = label_shares(ctx, y_vis, C)
+        def blocks_for(y_vis, sh=None):
+            sh = sh if sh is not None else label_shares(ctx, y_vis, C)
             return [block_matrix(b, sh, facts) for b in BLOCKS], sh
 
-        # ---- train on all training field-years (labels of other training fields only)
+        # ---- train on all training field-years (labels of other training fields, or as at test with --partners pred)
         y_train_vis = np.where(np.arange(N) < ntr, y, -1)
-        B_tr, _ = blocks_for(y_train_vis)
+        if partners == "true":
+            B_tr, _ = blocks_for(y_train_vis)
+        else:
+            fold = np.r_[tr["fold"].values, np.full(N - ntr, -1)]
+            B_tr, _ = blocks_for(None, fold_shares(ctx, y_train_vis, p0, fold, C))
         S_tr = StateBuilder(base, B_tr, device)
         D = train_D(S_tr, rtr, y, C, device, seed=0)
         tab = d_table(D, S_tr, rtr, device)
@@ -152,10 +160,10 @@ def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, log=print):
             out[f"B {name}"] = np.array(classes, dtype=object)[q]
             if order is not None:
                 out[f"B {name} queries"] = [trace_text(o) for o in order]
-        out.to_parquet(work / f"test_{t}.parquet", index=False)
+        out.to_parquet(work / f"test{sfx}_{t}.parquet", index=False)
         R = pd.DataFrame([r for r in rows_out if r["task"] == t])
         log(f"[test {t}] macro-F1 aef {a0:.3f}; best A {R[R.setting == 'A labels only'].macro_f1.max():.3f}; "
             f"best B {R[R.setting.str.startswith('B')].macro_f1.max():.3f}")
-    pd.DataFrame(rows_out).to_csv(work / "test.csv", index=False)
-    (work / "test.md").write_text("\n".join(L) + "\n")
-    log(f"[test] {work / 'test.md'}")
+    pd.DataFrame(rows_out).to_csv(work / f"test{sfx}.csv", index=False)
+    (work / f"test{sfx}.md").write_text("\n".join(L) + "\n")
+    log(f"[test] {work / f'test{sfx}.md'}")

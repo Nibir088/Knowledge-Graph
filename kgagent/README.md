@@ -1,7 +1,8 @@
 # kgagent: improve the AlphaEarth predictions with the network, inside the training data
 
 ```bash
-python -m kgagent oof baselines agent --pred graph_UT_state/splits/huc8/aef_mlp --work graph_UT_state/splits/huc8/agent
+python -m kgagent oof baselines agent test --pred graph_UT_state/splits/huc8/aef_mlp --work graph_UT_state/splits/huc8/agent
+python -m kgagent baselines agent test --partners pred --work graph_UT_state/splits/huc8/agent
 ```
 
 Rules
@@ -10,6 +11,10 @@ Rules
    fields, ...) are put into 5 folds, and each fold is predicted by a model trained on the other 4.
 3. Every gain is measured out of fold: whatever is learned on 4 folds is scored on the 5th.
 4. Main score: macro-F1 (classes weighted equally).
+5. `--partners true` (default): partners' labels = true labels of other training fields.
+   `--partners pred`: partners' labels as at test: a field of fold j reads the PREDICTED class (out-of-fold AlphaEarth)
+   of partners in its own fold and the true label of partners in other folds (folds = split units, like test units).
+   Outputs get the suffix `_pred` (baselines_pred.md, agent_pred.md, test_pred.md).
 
 | step | file | what | writes |
 |---|---|---|---|

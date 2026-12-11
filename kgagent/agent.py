@@ -29,6 +29,7 @@ Policy (offline reinforcement learning: fitted Q-iteration)
   The agent then starts with nothing seen and takes argmax_a Q until STOP (or every block is seen).
   One policy per lambda (--lambdas): lambda = 0 queries whenever it helps at all; larger lambda queries less.
 
+--partners pred: partners' labels as at test (evidence.fold_shares); outputs get the suffix _pred
 writes <work>/agent.md, agent.csv, agent_<task>.parquet (held-out prediction and the query sequence per lambda)
 """
 from __future__ import annotations
@@ -43,7 +44,7 @@ import torch.nn as nn
 
 from .baselines import f1s, macro_f1
 from .context import Context
-from .evidence import BLOCKS, PREREQ, block_matrix, label_shares
+from .evidence import BLOCKS, PARTNER_NOTE, PREREQ, block_matrix, fold_shares, label_shares
 
 K_BLOCKS = len(BLOCKS)
 STOP = K_BLOCKS
@@ -259,14 +260,15 @@ def trace_text(order_row):
     return ">".join(BLOCKS[k] for k in order_row if k >= 0) or "(none)"
 
 
-def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, log=print):
+def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, partners="true", log=print):
+    sfx = "" if partners == "true" else f"_{partners}"
     work = Path(work)
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     st = json.loads((work / "settings.json").read_text())
     tasks = [p.stem[4:] for p in sorted(work.glob("oof_*.parquet"))]
-    base_csv = pd.read_csv(work / "baselines.csv") if (work / "baselines.csv").exists() else None
+    base_csv = pd.read_csv(work / f"baselines{sfx}.csv") if (work / f"baselines{sfx}.csv").exists() else None
     L = ["# The agent: query network evidence one block at a time, then decide", "",
-         f"settings: `{json.dumps(st)}`; lambdas {list(lambdas)}", "",
+         f"settings: `{json.dumps(st)}`; lambdas {list(lambdas)}; partners: {partners}", "", PARTNER_NOTE[partners], "",
          "Training field-years, out of fold (learned on 4 folds, scored on the 5th). Labels read: true labels of OTHER "
          "training field-years of the SAME year only. queries / field = blocks the agent looked at; "
          "flips = predictions changed vs AlphaEarth (right = now correct, wrong = was correct before). "
@@ -286,7 +288,7 @@ def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, log=print):
         P = d[pcols].to_numpy(np.float32)
         fold = d["fold"].values
         ok = y >= 0
-        shares = label_shares(ctx, y, C)
+        shares = label_shares(ctx, y, C) if partners == "true" else fold_shares(ctx, y, P.argmax(1), fold, C)
         blocks = [block_matrix(b, shares, facts) for b in BLOCKS]
         S = StateBuilder(np.log(np.clip(P, 1e-6, 1)).astype(np.float32), blocks, device)
         p0 = P.argmax(1)
@@ -362,9 +364,9 @@ def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, log=print):
         for lam in lambdas:
             out[f"pred_l{lam}"] = np.array(classes, dtype=object)[res[lam][0]]
             out[f"queries_l{lam}"] = [trace_text(o) for o in res[lam][2]]
-        out.to_parquet(work / f"agent_{t}.parquet", index=False)
+        out.to_parquet(work / f"agent{sfx}_{t}.parquet", index=False)
         log(f"[agent {t}] " + ", ".join(f"lambda {lam}: macro-F1 {macro_f1(y[ok], res[lam][0][ok], C):.3f}, "
                                         f"{BITS[res[lam][1]][ok].sum(1).mean():.2f} queries" for lam in lambdas))
-    pd.DataFrame(rows_out).to_csv(work / "agent.csv", index=False)
-    (work / "agent.md").write_text("\n".join(L) + "\n")
-    log(f"[agent] {work / 'agent.md'}")
+    pd.DataFrame(rows_out).to_csv(work / f"agent{sfx}.csv", index=False)
+    (work / f"agent{sfx}.md").write_text("\n".join(L) + "\n")
+    log(f"[agent] {work / f'agent{sfx}.md'}")
