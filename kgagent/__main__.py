@@ -53,6 +53,8 @@ def main(argv=None):
     ap.add_argument("--strategies", nargs="+", help="label: pick strategies (default: all, see label.py)")
     ap.add_argument("--evidence", nargs="+", choices=["plain", "matched"], default=["plain", "matched"],
                     help="label: what D reads from labelled partners (default both, to compare)")
+    ap.add_argument("--facts", action="store_true",
+                    help="label: D also reads the field's water-right and catchment facts (default: labels only)")
     ap.add_argument("--device", help="cuda | cpu (default: cuda when available)")
     a = ap.parse_args(argv)
     for s in a.steps:
@@ -81,7 +83,7 @@ def main(argv=None):
             run_network(a.work, a.model, a.device)
         elif s == "label":
             from .label import run_label
-            run_label(a.work, a.budgets, a.strategies, a.rounds, a.device, a.evidence)
+            run_label(a.work, a.budgets, a.strategies, a.rounds, a.device, a.evidence, a.facts)
         elif s == "netcheck":
             from .netcheck import run_netcheck
             run_netcheck(a.work)

@@ -3,7 +3,11 @@
 The test split is treated as a new region. A budget of b % of its field-years gets its TRUE label "from a person"
 (here: read from the data). The graph then carries these labels to the other test fields: the decision model D reads
 the labels of a field's partners (adjacent rings, place of use, water right, diversion point, delivery area,
-HUC12, HUC10) plus the field's AlphaEarth probabilities and facts, and gives the class.
+HUC12, HUC10) plus the field's AlphaEarth probabilities, and gives the class.
+D is a correction ON TOP of AlphaEarth: logits = log p_AlphaEarth + correction(evidence), the correction starting
+at 0, so with no labelled partner D stays close to AlphaEarth. The field's own water-right and catchment facts are
+left out by default (--facts to add them): with few labels D leaned on them, and they do not transfer to the test
+regions (first huc8 run: D with no test label 0.375 vs AlphaEarth 0.434, crop).
 
 D per budget: trained on ALL training field-years (no folds), where only a random b % of the training fields'
 labels may be read as partners' labels (so D learns how much to trust few labelled neighbours, as at test).
@@ -48,7 +52,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .agent import MASKS, StateBuilder, train_D
+from .agent import MASKS, StateBuilder, mlp
 from .baselines import macro_f1
 from .context import Context
 from .evidence import BLOCKS, LABEL_BLOCKS, block_matrix, label_shares, matched_shares
@@ -57,12 +61,59 @@ STRATEGIES = ["random", "uncertain", "huc12", "connected", "adaptive", "errors f
 FULL = len(MASKS) - 1
 
 
+class Residual(torch.nn.Module):
+    """logits = log p_AlphaEarth + correction(evidence); the correction starts at 0, so with no evidence the
+    model starts as AlphaEarth and moves away only where the training data says so."""
+
+    def __init__(self, S, C):
+        super().__init__()
+        self.S, self.net = S, mlp(S.dim, C)
+        torch.nn.init.zeros_(self.net[-1].weight)
+        torch.nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, idx):
+        x = self.S(idx, torch.full((len(idx),), FULL, device=idx.device))
+        return self.S.base[idx] + self.net(x)
+
+
+def train_residual(S, rows, y, C, device, seed=0, epochs=40, patience=4, batch=8192):
+    torch.manual_seed(seed)
+    g = torch.Generator(device=device).manual_seed(seed)
+    rows = torch.as_tensor(rows, device=device)
+    yt = torch.as_tensor(np.array(y), device=device)
+    perm = rows[torch.randperm(len(rows), generator=g, device=device)]
+    nv = max(1, len(perm) // 10)
+    vr, tr = perm[:nv], perm[nv:]
+    M = Residual(S, C).to(device)
+    opt = torch.optim.Adam(M.net.parameters(), lr=1e-3)
+    best, state, bad = np.inf, None, 0
+    for _ in range(epochs):
+        M.train()
+        for idx in tr[torch.randperm(len(tr), generator=g, device=device)].split(batch):
+            opt.zero_grad()
+            torch.nn.functional.cross_entropy(M(idx), yt[idx]).backward()
+            opt.step()
+        M.eval()
+        with torch.no_grad():
+            v = float(torch.nn.functional.cross_entropy(M(vr), yt[vr]))
+        if v < best - 1e-4:
+            best, state, bad = v, {k: t.detach().clone() for k, t in M.state_dict().items()}, 0
+        else:
+            bad += 1
+            if bad >= patience:
+                break
+    M.load_state_dict(state)
+    M.eval()
+    return M
+
+
 @torch.no_grad()
-def d_prob(D, S, rows, device, batch=65536):
+def d_prob(M, S, rows, device, batch=65536):
+    M.S = S
     out = []
     for i in range(0, len(rows), batch):
         idx = torch.as_tensor(rows[i:i + batch], device=device)
-        out.append(torch.softmax(D(S(idx, torch.full((len(idx),), FULL, device=device))), 1).cpu().numpy())
+        out.append(torch.softmax(M(idx), 1).cpu().numpy())
     return np.concatenate(out)
 
 
@@ -109,7 +160,7 @@ def pick_fields(strategy, cand, k, conf, huc_key, adj, wrong, rng):
 
 
 def run_label(work, budgets=(0.01, 0.02, 0.05, 0.1, 0.2), strategies=None, rounds=3, device=None,
-              evidence=("plain", "matched"), log=print):
+              evidence=("plain", "matched"), use_facts=False, log=print):
     work = Path(work)
     strategies = strategies or STRATEGIES
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -118,7 +169,8 @@ def run_label(work, budgets=(0.01, 0.02, 0.05, 0.1, 0.2), strategies=None, round
     budgets = sorted(budgets)
     mid = budgets[len(budgets) // 2]
     L = ["# Which test fields to label? (simulation on the TEST split)", "",
-         f"settings: `{json.dumps(st)}`; budgets {budgets}; strategies {strategies}; adaptive rounds {rounds}; evidence {list(evidence)}", "",
+         f"settings: `{json.dumps(st)}`; budgets {budgets}; strategies {strategies}; adaptive rounds {rounds}; evidence {list(evidence)}; "
+         f"facts blocks: {use_facts}", "",
          "A budget of b % of the test field-years gets its true label; the graph (decision model D, trained with b % "
          "of training labels visible) carries them to the other test fields. "
          "**no graph** = picked fields right, others AlphaEarth; **with graph** = picked fields right, others D. "
@@ -164,10 +216,11 @@ def run_label(work, budgets=(0.01, 0.02, 0.05, 0.1, 0.2), strategies=None, round
 
         def blocks(y_vis, ev):
             sh = label_shares(ctx, y_vis, C)
-            out = [block_matrix(b, sh, facts) for b in BLOCKS]
+            use = BLOCKS if use_facts else LABEL_BLOCKS
+            out = [block_matrix(b, sh, facts) for b in use]
             if ev == "matched":
                 ms = matched_shares(ctx, y_vis, p0, C)
-                out = [np.c_[m, block_matrix(b, ms, facts)] if b in LABEL_BLOCKS else m for b, m in zip(BLOCKS, out)]
+                out = [np.c_[m, block_matrix(b, ms, facts)] if b in LABEL_BLOCKS else m for b, m in zip(use, out)]
             return out
 
         for b, ev in [(b, ev) for b in budgets for ev in evidence]:
@@ -176,7 +229,7 @@ def run_label(work, budgets=(0.01, 0.02, 0.05, 0.1, 0.2), strategies=None, round
             vis = np.zeros(N, bool)
             vis[np.random.default_rng(int(b * 1e4)).choice(rtr, max(1, int(round(b * len(rtr)))), replace=False)] = True
             S_tr = StateBuilder(base, blocks(np.where(vis, y, -1), ev), device)
-            D = train_D(S_tr, rtr, y, C, device, seed=0)
+            D = train_residual(S_tr, rtr, y, C, device, seed=0)
 
             def apply(pick):
                 y_vis = y_train_all.copy()
