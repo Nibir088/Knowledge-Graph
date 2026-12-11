@@ -71,10 +71,12 @@ NQ = BITS.sum(1)
 class StateBuilder:
     """What the agent / D sees for rows `idx` under seen-block masks `m` (ints)."""
 
-    def __init__(self, base, blocks, device):
+    def __init__(self, base, blocks, device, norm=None):
+        """norm = (mean, sd) of the blocks to reuse (test: the training values); default: from these blocks."""
         self.base = torch.as_tensor(base, device=device)
         B = np.hstack(blocks).astype(np.float32)
-        mu, sd = B.mean(0), B.std(0) + 1e-6
+        mu, sd = norm if norm is not None else (B.mean(0), B.std(0) + 1e-6)
+        self.norm = (mu, sd)
         self.B = torch.as_tensor((B - mu) / sd, device=device)
         self.col = torch.as_tensor(np.concatenate([np.full(b.shape[1], k) for k, b in enumerate(blocks)]), device=device)
         self.bits = torch.as_tensor(BITS, device=device)
