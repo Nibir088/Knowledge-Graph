@@ -3,6 +3,7 @@
 ```bash
 python -m kgagent oof baselines agent test --pred graph_UT_state/splits/huc8/aef_mlp --work graph_UT_state/splits/huc8/agent
 python -m kgagent baselines agent test --partners pred --work graph_UT_state/splits/huc8/agent
+python -m kgagent baselines agent test --partners prob --work graph_UT_state/splits/huc8/agent
 ```
 
 Rules
@@ -15,6 +16,9 @@ Rules
    `--partners pred`: partners' labels as at test: a field of fold j reads the PREDICTED class (out-of-fold AlphaEarth)
    of partners in its own fold and the true label of partners in other folds (folds = split units, like test units).
    Outputs get the suffix `_pred` (baselines_pred.md, agent_pred.md, test_pred.md).
+   `--partners prob`: no partner label at all: every partner gives its predicted probabilities (out-of-fold
+   AlphaEarth; at test: AlphaEarth of the kgclassify model); true labels only as target and reward. Same setting in
+   training and test (outputs `_prob`).
 
 | step | file | what | writes |
 |---|---|---|---|

@@ -29,7 +29,8 @@ Policy (offline reinforcement learning: fitted Q-iteration)
   The agent then starts with nothing seen and takes argmax_a Q until STOP (or every block is seen).
   One policy per lambda (--lambdas): lambda = 0 queries whenever it helps at all; larger lambda queries less.
 
---partners pred: partners' labels as at test (evidence.fold_shares); outputs get the suffix _pred
+--partners pred: partners' labels as at test (evidence.fold_shares)
+--partners prob: partners give only their predicted probabilities, never a label (evidence.prob_shares); outputs get the suffix _pred
 writes <work>/agent.md, agent.csv, agent_<task>.parquet (held-out prediction and the query sequence per lambda)
 """
 from __future__ import annotations
@@ -44,7 +45,7 @@ import torch.nn as nn
 
 from .baselines import f1s, macro_f1
 from .context import Context
-from .evidence import BLOCKS, PARTNER_NOTE, PREREQ, block_matrix, fold_shares, label_shares
+from .evidence import BLOCKS, PARTNER_NOTE, PREREQ, block_matrix, make_shares
 
 K_BLOCKS = len(BLOCKS)
 STOP = K_BLOCKS
@@ -288,7 +289,7 @@ def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, partners="true", log
         P = d[pcols].to_numpy(np.float32)
         fold = d["fold"].values
         ok = y >= 0
-        shares = label_shares(ctx, y, C) if partners == "true" else fold_shares(ctx, y, P.argmax(1), fold, C)
+        shares = make_shares(partners, ctx, y, P, fold, C)
         blocks = [block_matrix(b, shares, facts) for b in BLOCKS]
         S = StateBuilder(np.log(np.clip(P, 1e-6, 1)).astype(np.float32), blocks, device)
         p0 = P.argmax(1)
@@ -357,7 +358,7 @@ def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, partners="true", log
         for i in ex:
             top = s_adj[i].argmax()
             L.append(f"- {order_ids[i]}: AlphaEarth {classes[p0[i]]} ({P[i].max():.2f}); queried {trace_text(res[lam_show][2][i])}; "
-                     f"adjacent: {int(n_adj[i])} labelled, {s_adj[i][top]:.0%} {classes[top]} -> {classes[q[i]]} (true {classes[y[i]]})")
+                     f"adjacent: {int(n_adj[i])} {'partners, mean predicted' if partners == 'prob' else 'labelled,'} {s_adj[i][top]:.0%} {classes[top]} -> {classes[q[i]]} (true {classes[y[i]]})")
         L.append("")
         out = pd.DataFrame({"id": order_ids, "year": d["year"].values, "fold": fold, "label": d["label"].values,
                             "pred_aef": np.array(classes, dtype=object)[p0]})

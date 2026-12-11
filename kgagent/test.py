@@ -19,6 +19,9 @@ What a test field may read as "labels" of its partners:
 
 --partners pred: the models are trained with partners' labels as at test (evidence.fold_shares: own-fold partners
   give their predicted class, other folds their true label), i.e. the way B reads them; outputs get the suffix _pred
+--partners prob: no partner label anywhere. Every partner (training: out-of-fold AlphaEarth; test: AlphaEarth of the
+  kgclassify model) gives its predicted probabilities; the models are trained and applied on the same blocks
+  (setting "prob", no A / B, no rounds); outputs get the suffix _prob
 writes <work>/test.md, test.csv, test_<task>.parquet
 """
 from __future__ import annotations
@@ -33,7 +36,7 @@ import torch
 from .agent import BITS, K_BLOCKS, StateBuilder, d_table, rollout, train_D, train_Q, trace_text
 from .baselines import f1s, macro_f1
 from .context import Context
-from .evidence import BLOCKS, PARTNER_NOTE, block_matrix, fold_shares, label_shares
+from .evidence import BLOCKS, PARTNER_NOTE, block_matrix, fold_shares, label_shares, prob_shares
 
 
 def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, partners="true", log=print):
@@ -49,7 +52,8 @@ def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, partners="t
          "B = training partners' labels + test partners' predicted class in place of a label "
          "(round 1: AlphaEarth; round r: the same method's prediction in round r-1). "
          "labelled adjacent = share of test field-years with at least one adjacent partner that has a label "
-         "(A: a training field; B: any). queries / field = blocks the agent looked at.", ""]
+         "(A: a training field; B: any; prob: any adjacent partner, since none has a label). "
+         "queries / field = blocks the agent looked at.", ""]
     rows_out, ctx, facts = [], None, {}
     for t in tasks:
         tr = pd.read_parquet(work / f"oof_{t}.parquet")
@@ -86,6 +90,8 @@ def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, partners="t
         y_train_vis = np.where(np.arange(N) < ntr, y, -1)
         if partners == "true":
             B_tr, _ = blocks_for(y_train_vis)
+        elif partners == "prob":
+            B_tr, sh_prob = blocks_for(None, prob_shares(ctx, P))      # every partner: predicted probabilities
         else:
             fold = np.r_[tr["fold"].values, np.full(N - ntr, -1)]
             B_tr, _ = blocks_for(None, fold_shares(ctx, y_train_vis, p0, fold, C))
@@ -98,9 +104,9 @@ def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, partners="t
         agents = {lam: train_Q(S_tr, D, C, rtr, tab, y[rtr], w, lam, device, seed=0) for lam in lambdas}
         log(f"[test {t}] trained D and {len(agents)} agents on {len(rtr):,} training field-years")
 
-        def apply(y_vis):
-            """D(all) and every agent on the test rows, partners' labels = y_vis."""
-            B, sh = blocks_for(y_vis)
+        def apply(y_vis, sh=None):
+            """D(all) and every agent on the test rows, partners' labels = y_vis (or the given blocks sh)."""
+            B, sh = blocks_for(y_vis, sh)
             S = StateBuilder(base, B, device, norm=S_tr.norm)
             full = d_table(D, S, rte, device)
             out = {"D(all)": (full[:, -1].astype(int), np.full(len(rte), K_BLOCKS), None)}
@@ -127,6 +133,31 @@ def run_test(work, lambdas=(0.0, 0.01, 0.05), rounds=3, device=None, partners="t
             L.append(f"| {setting} | {name} | {r['accuracy']:.3f} | {r['macro_f1']:.3f} | {r['macro_f1'] - a0:+.3f} | "
                      f"{qtxt} | {r['labelled_adjacent']:.1%} |")
 
+        if partners == "prob":
+            line("-", "aef", p0[rte], np.zeros(len(rte)), sh_prob)
+            resP, _ = apply(None, sh_prob)
+            for name, (q, nq, _) in resP.items():
+                line("prob", name, q, nq, sh_prob)
+            lam_show = f"agent lambda={lambdas[len(lambdas) // 2]}"
+            qP = resP[lam_show][0]
+            F = {"aef": f1s(yt[ok], p0[rte][ok], C), "D(all)": f1s(yt[ok], resP["D(all)"][0][ok], C),
+                 "agent": f1s(yt[ok], qP[ok], C)}
+            L += ["", f"F1 per class ({lam_show}):", "", "| class | n | aef | D(all) | agent |", "|---|---:|---:|---:|---:|"]
+            for c, name in enumerate(classes):
+                L.append(f"| {name} | {int((yt[ok] == c).sum()):,} | {F['aef'][c]:.3f} | {F['D(all)'][c]:.3f} | "
+                         f"{F['agent'][c]:.3f} |")
+            L.append("")
+            out = pd.DataFrame({"id": order_te, "year": te["year"].values, "label": te["label"].values,
+                                "pred_aef": np.array(classes, dtype=object)[p0[rte]]})
+            for name, (q, _, order) in resP.items():
+                out[name] = np.array(classes, dtype=object)[q]
+                if order is not None:
+                    out[f"{name} queries"] = [trace_text(o) for o in order]
+            out.to_parquet(work / f"test{sfx}_{t}.parquet", index=False)
+            R = pd.DataFrame([r for r in rows_out if r["task"] == t])
+            log(f"[test {t}] macro-F1 aef {a0:.3f}; " + ", ".join(f"{m} {v:.3f}" for m, v in
+                                                               zip(R.method[1:], R.macro_f1[1:])))
+            continue
         _, sh0 = blocks_for(y_train_vis)
         line("-", "aef", p0[rte], np.zeros(len(rte)), sh0)
         # A: labels of training partners only

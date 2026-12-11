@@ -27,9 +27,10 @@ def main(argv=None):
     ap.add_argument("--model", choices=["mlp", "lr"], default="mlp", help="baselines: correction model (default mlp)")
     ap.add_argument("--lambdas", type=float, nargs="+", default=[0.0, 0.01, 0.05],
                     help="agent: cost per query (one policy per value)")
-    ap.add_argument("--partners", choices=["true", "pred"], default="true",
+    ap.add_argument("--partners", choices=["true", "pred", "prob"], default="true",
                     help="partners' labels: true = true labels of other training fields; pred = as at test: own-fold "
-                         "partners give their predicted class, other folds their true label (outputs *_pred)")
+                         "partners give their predicted class, other folds their true label (outputs *_pred); "
+                         "prob = every partner gives only its predicted probabilities, no label (outputs *_prob)")
     ap.add_argument("--rounds", type=int, default=3, help="test: rounds with test partners' predictions")
     ap.add_argument("--device", help="cuda | cpu (default: cuda when available)")
     a = ap.parse_args(argv)

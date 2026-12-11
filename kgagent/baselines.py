@@ -16,6 +16,7 @@ Correction model (--model): mlp = log p + block -> 64 -> 64 -> classes (ReLU), A
 10% of the fit rows; lr = logistic regression. No class weighting.
 A block's gain = its macro-F1 minus stats:none.
 --partners pred: partners' labels as at test (evidence.fold_shares)
+--partners prob: partners give only their predicted probabilities, never a label (evidence.prob_shares)
 writes <work>/baselines.md, baselines.csv (with --partners pred: baselines_pred.md, baselines_pred.csv)
 """
 from __future__ import annotations
@@ -29,7 +30,7 @@ import torch
 import torch.nn as nn
 
 from .context import Context
-from .evidence import BLOCKS, CHAINS, HOP1, PARTNER_NOTE, block_matrix, fold_shares, label_shares
+from .evidence import BLOCKS, CHAINS, HOP1, PARTNER_NOTE, block_matrix, make_shares
 
 
 def f1s(y, p, C):
@@ -153,7 +154,7 @@ def run_baselines(work, model="mlp", device=None, partners="true", log=print):
         ok = y >= 0
         p0 = P.argmax(1)
         # each field sees the other training fields' labels (or predicted classes), never its own
-        shares = label_shares(ctx, y, C) if partners == "true" else fold_shares(ctx, y, p0, fold, C)
+        shares = make_shares(partners, ctx, y, P, fold, C)
         base = np.log(np.clip(P, 1e-6, 1))
         res = {}
 

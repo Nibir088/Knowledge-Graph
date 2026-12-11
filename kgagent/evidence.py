@@ -64,7 +64,32 @@ PARTNER_NOTE = {
             "partners in its own fold j, and the TRUE label of partners in the other folds. Folds are split units "
             "(e.g. HUC8s), so this is the situation of a test field (test neighbours: predictions; training "
             "neighbours: labels).",
+    "prob": "Partners give NO label: every partner gives its PREDICTED PROBABILITIES (out-of-fold AlphaEarth); a "
+            "label block = mean predicted probabilities of the partners + log(1 + number of partners) + no-partner flag. "
+            "True labels are used only as the target (decision model) and in the reward (agent).",
 }
+
+
+def prob_shares(ctx: Context, P: np.ndarray) -> dict:
+    """for every label block: mean predicted probabilities of all partners (no labels), and the partner count.
+    A partner in another fold was predicted by a model whose training data included this field's fold; its
+    prediction is of a different field, so the effect is taken as negligible."""
+    N, C = P.shape
+    Z = np.c_[P, np.ones(N)]
+    res = {}
+    for k, (kind, v) in partners(ctx).items():
+        m, n = pair_mean(*v, Z, N) if kind == "pairs" else group_mean(*v, Z, N)
+        res[k] = (m[:, :C].astype(np.float32), n.astype(np.float32))
+    return res
+
+
+def make_shares(partners_mode, ctx, y, P, fold, C):
+    """the label blocks for --partners true / pred / prob."""
+    if partners_mode == "true":
+        return label_shares(ctx, y, C)
+    if partners_mode == "pred":
+        return fold_shares(ctx, y, P.argmax(1), fold, C)
+    return prob_shares(ctx, P)
 
 
 def fold_shares(ctx: Context, y: np.ndarray, p0: np.ndarray, fold: np.ndarray, C: int) -> dict:
