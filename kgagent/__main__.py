@@ -7,6 +7,8 @@ steps
   baselines  what the network statistics can add: neighbour vote, selector, one model per block (baselines.py)
   agent      queries evidence blocks one at a time, then decides; learned by fitted Q-iteration (agent.py)
   test       the agent trained on all training data, scored on the TEST split (test.py)
+  map        satellite map of one region and year: each field green (correct) / red (error), hover for details
+             (errormap.py), e.g. map --task crop --source oof --year 2023 --huc8 16020204
 
 example
   python -m kgagent oof baselines --pred graph_UT_state/splits/huc8/aef_mlp --work graph_UT_state/splits/huc8/agent
@@ -18,7 +20,7 @@ import time
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m kgagent", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test"])
+    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test", "map"])
     ap.add_argument("--pred", help="kgclassify output folder (oof step)")
     ap.add_argument("--work", required=True, help="output folder")
     ap.add_argument("--folds", type=int, default=5)
@@ -32,6 +34,12 @@ def main(argv=None):
                          "partners give their predicted class, other folds their true label (outputs *_pred); "
                          "prob = every partner gives only its predicted probabilities, no label (outputs *_prob)")
     ap.add_argument("--rounds", type=int, default=3, help="test: rounds with test partners' predictions")
+    ap.add_argument("--task", default="crop", help="map: crop | irrigation | fallow")
+    ap.add_argument("--source", choices=["oof", "test"], default="oof", help="map: training out-of-fold or test")
+    ap.add_argument("--year", type=int, help="map: year")
+    ap.add_argument("--huc8", help="map: region = HUC8 code")
+    ap.add_argument("--county", help="map: region = county name")
+    ap.add_argument("--basin", help="map: region = basin name")
     ap.add_argument("--device", help="cuda | cpu (default: cuda when available)")
     a = ap.parse_args(argv)
     for s in a.steps:
@@ -50,6 +58,11 @@ def main(argv=None):
         elif s == "test":
             from .test import run_test
             run_test(a.work, a.lambdas, a.rounds, a.device, a.partners)
+        elif s == "map":
+            from .errormap import run_map
+            if a.year is None:
+                ap.error("map needs --year")
+            run_map(a.work, a.task, a.source, a.year, a.huc8, a.county, a.basin)
         print(f"=== {s} done in {time.time() - t:.0f} s")
 
 
