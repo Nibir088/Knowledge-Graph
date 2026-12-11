@@ -58,6 +58,30 @@ def label_shares(ctx: Context, y_visible: np.ndarray, C: int) -> dict:
     return res
 
 
+def matched_shares(ctx: Context, y_visible: np.ndarray, p0: np.ndarray, C: int) -> dict:
+    """like label_shares, but only partners whose AlphaEarth class p0 is the SAME as the field's own p0:
+    "the labelled partners that AlphaEarth called the same as me: what are they really?" (AlphaEarth's errors
+    cluster, so a labelled neighbour's correction is likely to be mine too)."""
+    N = ctx.N
+    Z = np.zeros((N, C + 1))
+    ok = y_visible >= 0
+    Z[ok, y_visible[ok]] = 1
+    Z[:, C] = ok
+    res = {}
+    for k, (kind, v) in partners(ctx).items():
+        if kind == "pairs":
+            i, j = v
+            same = p0[i] == p0[j]
+            m, n = pair_mean(i[same], j[same], Z, N)
+        else:
+            r, key = v
+            m, n = group_mean(r, np.asarray(key, dtype=object) + "|" + p0[r].astype(str), Z, N)
+        lab_n = m[:, C] * n
+        shares = np.where(lab_n[:, None] > 0, m[:, :C] * n[:, None] / np.maximum(lab_n, 1)[:, None], 0.0)
+        res[k] = (shares.astype(np.float32), lab_n.astype(np.float32))
+    return res
+
+
 PARTNER_NOTE = {
     "true": "Partners' labels: TRUE labels of other training field-years of the same year.",
     "pred": "Partners' labels as at test: a field of fold j reads the PREDICTED class (out-of-fold AlphaEarth) of "
