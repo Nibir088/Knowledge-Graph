@@ -4,7 +4,8 @@ Improving AlphaEarth predictions with the network, inside the TRAINING data (inf
 
 steps
   oof        out-of-fold AlphaEarth predictions for every training field-year (oof.py)
-  baselines  what the network statistics can add: neighbour vote, one model per block of statistics (baselines.py)
+  baselines  what the network statistics can add: neighbour vote, selector, one model per block (baselines.py)
+  agent      queries evidence blocks one at a time, then decides; learned by fitted Q-iteration (agent.py)
 
 example
   python -m kgagent oof baselines --pred graph_UT_state/splits/huc8/aef_mlp --work graph_UT_state/splits/huc8/agent
@@ -16,13 +17,15 @@ import time
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m kgagent", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("steps", nargs="+", choices=["oof", "baselines"])
+    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent"])
     ap.add_argument("--pred", help="kgclassify output folder (oof step)")
     ap.add_argument("--work", required=True, help="output folder")
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--embeddings", help="table with aef_00..aef_63 per id, as for kgclassify")
     ap.add_argument("--model", choices=["mlp", "lr"], default="mlp", help="baselines: correction model (default mlp)")
+    ap.add_argument("--lambdas", type=float, nargs="+", default=[0.0, 0.01, 0.05],
+                    help="agent: cost per query (one policy per value)")
     ap.add_argument("--device", help="cuda | cpu (default: cuda when available)")
     a = ap.parse_args(argv)
     for s in a.steps:
@@ -35,6 +38,9 @@ def main(argv=None):
         elif s == "baselines":
             from .baselines import run_baselines
             run_baselines(a.work, a.model, a.device)
+        elif s == "agent":
+            from .agent import run_agent
+            run_agent(a.work, a.lambdas, a.device)
         print(f"=== {s} done in {time.time() - t:.0f} s")
 
 
