@@ -9,6 +9,9 @@ steps
   test       the agent trained on all training data, scored on the TEST split (test.py)
   map        satellite map of one region and year: each field green (correct) / red (error), hover for details
              (errormap.py), e.g. map --source oof --year 2023 --huc8 16020204 (crop, irrigation, fallow)
+  netfeat    network features per field-year from the graph only, no labels (netfeat.py) -> <work>/netfeat.parquet
+  network    how much the network knows: network only, AlphaEarth + network, per group; training (out of fold)
+             and test (network.py)
   netcheck   is the network correct? water links (place of use, water right, diversion point, delivery) per label,
              no model (netcheck.py)
 
@@ -22,7 +25,7 @@ import time
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m kgagent", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test", "map", "netcheck"])
+    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test", "map", "netcheck", "netfeat", "network"])
     ap.add_argument("--pred", help="kgclassify output folder (oof step)")
     ap.add_argument("--work", required=True, help="output folder")
     ap.add_argument("--folds", type=int, default=5)
@@ -61,6 +64,14 @@ def main(argv=None):
         elif s == "test":
             from .test import run_test
             run_test(a.work, a.lambdas, a.rounds, a.device, a.partners)
+        elif s == "netfeat":
+            import json as _j
+            from pathlib import Path as _P
+            from .netfeat import build_netfeat
+            build_netfeat(_j.loads((_P(a.work) / "settings.json").read_text())["graph"], a.work)
+        elif s == "network":
+            from .network import run_network
+            run_network(a.work, a.model, a.device)
         elif s == "netcheck":
             from .netcheck import run_netcheck
             run_netcheck(a.work)
