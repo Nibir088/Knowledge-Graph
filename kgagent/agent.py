@@ -3,8 +3,13 @@ and decides the class. Everything is learned on K-1 folds and scored on the held
 
 Episode (one field-year)
   start     the field's out-of-fold AlphaEarth probabilities; no evidence seen
-  actions   query one block not yet seen: adjacent, place_of_use, delivery, huc12, water_right, catchment
-            (evidence.py; a query reveals that block's statistics), or STOP
+  actions   query one block not yet seen (evidence.py; a query reveals that block's statistics), or STOP.
+            11 blocks on 5 paths; a further hop only after the hop before it on its path:
+              adjacency  adjacent > adjacent_2 > adjacent_3
+              water      place_of_use > same_right > same_source
+              area       huc12 > huc10
+              delivery, water_facts, catchment
+            So the agent also decides how far to go along each path.
   STOP      the decision model D gives the class from AlphaEarth + the blocks seen so far
   reward    w_y * [D is right] - lambda * (number of queries)
             w_y = sqrt(balanced class weight), mean 1: a right answer on a rarer class is worth a little more (macro-F1)
@@ -14,7 +19,8 @@ Decision model D
   trained with random sets of hidden blocks, so it can decide from any subset. No class weighting.
 
 Policy (offline reinforcement learning: fitted Q-iteration)
-  With 6 blocks there are 64 possible sets of seen blocks; D's answer is computed for every field and every set.
+  With the hop order there are 384 possible sets of seen blocks (states); D's answer is computed for every field
+  and every state.
   Q(state, action) = expected reward of taking the action and then acting well. A network predicts Q for all 7
   actions from what the agent has seen (AlphaEarth, the seen blocks, the flags and D's current probabilities).
     iteration 0: Q(s, block b) is fitted to the reward of stopping right after b (one step ahead)
@@ -37,12 +43,29 @@ import torch.nn as nn
 
 from .baselines import f1s, macro_f1
 from .context import Context
-from .evidence import BLOCKS, block_matrix, label_shares
+from .evidence import BLOCKS, PREREQ, block_matrix, label_shares
 
 K_BLOCKS = len(BLOCKS)
 STOP = K_BLOCKS
-MASKS = np.arange(2 ** K_BLOCKS)
-BITS = ((MASKS[:, None] >> np.arange(K_BLOCKS)) & 1).astype(np.float32)       # 64 x 6
+
+
+def _states():
+    """every set of seen blocks that respects the hop order (as bit masks), its bits, and the transitions."""
+    pre = [BLOCKS.index(PREREQ[b]) if b in PREREQ else -1 for b in BLOCKS]
+    masks = [m for m in range(2 ** K_BLOCKS)
+             if all(not (m >> b) & 1 or pre[b] < 0 or (m >> pre[b]) & 1 for b in range(K_BLOCKS))]
+    index = {m: i for i, m in enumerate(masks)}
+    bits = ((np.array(masks)[:, None] >> np.arange(K_BLOCKS)) & 1).astype(np.float32)
+    nxt = np.full((len(masks), K_BLOCKS), -1, np.int64)       # state after querying block b (-1: not allowed)
+    for i, m in enumerate(masks):
+        for b in range(K_BLOCKS):
+            if not (m >> b) & 1 and (m | 1 << b) in index:
+                nxt[i, b] = index[m | 1 << b]
+    return np.array(masks), bits, nxt
+
+
+MASKS, BITS, NEXT = _states()       # state 0 = nothing seen; the last state = everything seen
+NQ = BITS.sum(1)
 
 
 class StateBuilder:
@@ -74,7 +97,7 @@ def train_D(S, rows, y, C, device, seed=0, epochs=40, patience=4, batch=8192):
     perm = rows[torch.randperm(len(rows), generator=g, device=device)]
     nv = max(1, len(perm) // 10)
     vr, tr = perm[:nv], perm[nv:]
-    vm = torch.randint(0, len(MASKS), (nv,), generator=g, device=device)
+    vm = torch.randint(0, len(MASKS), (nv,), generator=g, device=device)      # random states
     D = mlp(S.dim, C).to(device)
     opt = torch.optim.Adam(D.parameters(), lr=1e-3)
     best, state, bad = np.inf, None, 0
@@ -101,10 +124,10 @@ def train_D(S, rows, y, C, device, seed=0, epochs=40, patience=4, batch=8192):
 
 @torch.no_grad()
 def d_table(D, S, rows, device, batch=65536):
-    """D's predicted class and probabilities for every row x every one of the 64 seen-block sets."""
+    """D's predicted class for every row x every state."""
     n = len(rows)
     pred = np.zeros((n, len(MASKS)), np.int16)
-    for m in MASKS:
+    for m in range(len(MASKS)):
         for i in range(0, n, batch):
             idx = torch.as_tensor(rows[i:i + batch], device=device)
             pred[i:i + batch, m] = D(S(idx, torch.full((len(idx),), int(m), device=device))).argmax(1).cpu().numpy()
@@ -124,54 +147,79 @@ class QNet(nn.Module):
         return self.net(torch.cat([x, p], 1))
 
 
-def valid_actions(m, device):
-    """n x 7: True where the action is allowed (an unseen block, or STOP)."""
-    bits = torch.as_tensor(BITS, device=device)[m]
-    return torch.cat([bits == 0, torch.ones(len(m), 1, dtype=torch.bool, device=device)], 1)
+_NEXT = {}
+
+
+def next_t(device):
+    if str(device) not in _NEXT:
+        _NEXT[str(device)] = torch.as_tensor(NEXT, device=device)
+    return _NEXT[str(device)]
+
+
+def valid_actions(s, device):
+    """n x (K+1): True where the action is allowed (a block allowed from state s, or STOP)."""
+    return torch.cat([next_t(device)[s] >= 0, torch.ones(len(s), 1, dtype=torch.bool, device=device)], 1)
+
+
+def step(s, a, device):
+    """state after action a (STOP or a not-allowed block: unchanged)."""
+    nx = next_t(device)[s, a.clamp(max=K_BLOCKS - 1)]
+    return torch.where((a != STOP) & (nx >= 0), nx, s)
 
 
 @torch.no_grad()
-def follow(Q, idx, m):
-    """Run the greedy policy of Q from seen-block set m until STOP (or all blocks seen). Returns the final set."""
+def follow(Q, idx, s):
+    """Run the greedy policy of Q from state s until STOP (or nothing left to query). Returns the final state."""
     if Q is None:
-        return m
-    active = valid_actions(m, m.device)[:, :K_BLOCKS].any(1)
+        return s
+    device = s.device
+    active = valid_actions(s, device)[:, :K_BLOCKS].any(1)
     for _ in range(K_BLOCKS):
         if not active.any():
             break
-        a = Q(idx, m).masked_fill(~valid_actions(m, m.device), -1e9).argmax(1)
+        a = Q(idx, s).masked_fill(~valid_actions(s, device), -1e9).argmax(1)
         go = active & (a != STOP)
-        m = torch.where(go, m | (2 ** a.clamp(max=K_BLOCKS - 1)), m)
-        active = go
-    return m
+        s = torch.where(go, step(s, a, device), s)
+        active = go & valid_actions(s, device)[:, :K_BLOCKS].any(1)
+    return s
 
 
-def train_Q(S, D, C, rows, R, device, iters=3, epochs=3, seed=0, batch=8192):
-    """Fitted Q-iteration with rollout targets. R[j, mask] = reward of stopping with that mask for local row j.
+def train_Q(S, D, C, rows, tab, y, w, lam, device, iters=3, epochs=3, seed=0, batch=4096):
+    """Fitted Q-iteration with rollout targets. Reward of stopping in state s for local row j:
+    w[y_j] * [tab[j, s] == y_j] - lam * (blocks seen in s).
     Q_k(s, b) is fitted to the reward reached by querying b and then following the policy of Q_{k-1}
     (Q_0: stop right after b); Q_k(s, STOP) to the reward of stopping now. Using the reward actually reached,
     not max of Q_{k-1}, avoids the upward bias of taking a max over noisy estimates."""
     torch.manual_seed(seed)
     g = torch.Generator(device=device).manual_seed(seed)
-    Rt = torch.as_tensor(R, device=device)
+    tab_t = torch.as_tensor(tab, device=device)
+    y_t = torch.as_tensor(np.array(y), device=device)
+    wy = torch.as_tensor(np.asarray(w, np.float32), device=device)[y_t]
+    nq = torch.as_tensor(NQ, device=device)
     rows_t = torch.as_tensor(rows, device=device)
     n = len(rows)
-    single = torch.as_tensor(2 ** np.arange(K_BLOCKS), device=device)
+
+    def reward(j, s):
+        return (tab_t[j, s] == y_t[j]).float() * wy[j] - lam * nq[s]
+
     prev = None
     for it in range(iters):
         Q = QNet(S, D, C).to(device)
         opt = torch.optim.Adam(Q.net.parameters(), lr=1e-3)
         for _ in range(epochs):
             for j in torch.randperm(n, generator=g, device=device).split(batch):
-                m = torch.randint(0, len(MASKS), (len(j),), generator=g, device=device)
+                s = torch.randint(0, len(MASKS), (len(j),), generator=g, device=device)
                 idx = rows_t[j]
-                ok = valid_actions(m, device)
+                ok = valid_actions(s, device)
                 tgt = torch.zeros(len(j), K_BLOCKS + 1, device=device)
-                tgt[:, STOP] = Rt[j, m]
-                for b in range(K_BLOCKS):
-                    tgt[:, b] = Rt[j, follow(prev, idx, m | single[b])]
+                tgt[:, STOP] = reward(j, s)
+                # every block at once: K copies of the batch
+                jj, ii = j.repeat(K_BLOCKS), idx.repeat(K_BLOCKS)
+                bb = torch.arange(K_BLOCKS, device=device).repeat_interleave(len(j))
+                s2 = step(s.repeat(K_BLOCKS), bb, device)
+                tgt[:, :K_BLOCKS] = reward(jj, follow(prev, ii, s2)).view(K_BLOCKS, len(j)).T
                 opt.zero_grad()
-                out = Q(idx, m)
+                out = Q(idx, s)
                 loss = ((out - tgt) ** 2 * ok).sum() / ok.sum()
                 loss.backward()
                 opt.step()
@@ -182,24 +230,26 @@ def train_Q(S, D, C, rows, R, device, iters=3, epochs=3, seed=0, batch=8192):
 
 @torch.no_grad()
 def rollout(Q, rows, device, batch=65536):
-    """Run the policy from 'nothing seen'. Returns final mask and the query order per row."""
+    """Run the policy from 'nothing seen'. Returns the final state and the query order per row."""
     n = len(rows)
     final = np.zeros(n, np.int64)
     order = np.full((n, K_BLOCKS), -1, np.int8)
     for i in range(0, n, batch):
         idx = torch.as_tensor(rows[i:i + batch], device=device)
-        m = torch.zeros(len(idx), dtype=torch.long, device=device)
+        s = torch.zeros(len(idx), dtype=torch.long, device=device)
         active = torch.ones(len(idx), dtype=torch.bool, device=device)
-        for step in range(K_BLOCKS):
-            q = Q(idx, m).masked_fill(~valid_actions(m, device), -1e9)
+        sub = order[i:i + batch]
+        for k in range(K_BLOCKS):
+            q = Q(idx, s).masked_fill(~valid_actions(s, device), -1e9)
             a = q.argmax(1)
             go = active & (a != STOP)
-            order[i:i + batch, step][go.cpu().numpy()] = a[go].cpu().numpy()
-            m = torch.where(go, m | (2 ** a.clamp(max=K_BLOCKS - 1)), m)
-            active = go
+            g = go.cpu().numpy()
+            sub[g, k] = a[go].cpu().numpy()
+            s = torch.where(go, step(s, a, device), s)
+            active = go & valid_actions(s, device)[:, :K_BLOCKS].any(1)
             if not active.any():
                 break
-        final[i:i + batch] = m.cpu().numpy()
+        final[i:i + batch] = s.cpu().numpy()
     return final, order
 
 
@@ -224,7 +274,7 @@ def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, log=print):
         d = pd.read_parquet(work / f"oof_{t}.parquet")
         if ctx is None:
             ctx = Context(Path(st["graph"]), d["id"].reset_index(drop=True), d["year"].values, log)
-            facts = {"water_right": ctx.water_right(), "catchment": ctx.catchment_facts()}
+            facts = {"water_facts": ctx.water_right(), "catchment": ctx.catchment_facts()}
             order_ids = d["id"].values
         d = d.set_index("id").loc[order_ids]
         pcols = [c for c in d.columns if c.startswith("p_")]
@@ -253,10 +303,8 @@ def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, log=print):
             cnt = np.bincount(y[fit_rows], minlength=C).astype(float)
             w = np.sqrt(cnt.sum() / (C * np.maximum(cnt, 1)))
             w = w / (w[y[fit_rows]].mean())
-            right = (tab_fit == y[fit_rows][:, None]).astype(np.float32) * w[y[fit_rows]][:, None].astype(np.float32)
-            nq = BITS.sum(1)
             for lam in lambdas:
-                Qn = train_Q(S, D, C, fit_rows, right - lam * nq[None, :], device, seed=int(k))
+                Qn = train_Q(S, D, C, fit_rows, tab_fit, y[fit_rows], w, lam, device, seed=int(k))
                 final, order = rollout(Qn, hold, device)
                 res[lam][0][hold] = tab_hold[np.arange(len(hold)), final]
                 res[lam][1][hold] = final
@@ -276,7 +324,7 @@ def run_agent(work, lambdas=(0.0, 0.01, 0.05), device=None, log=print):
 
         line("aef", p0, np.zeros(N))
         if base_csv is not None:
-            for m in ("selector", "stats:adjacent", "stats:all"):
+            for m in ("selector", "stats:adjacent", "stats:hop1", "stats:all"):
                 b = base_csv[(base_csv["task"] == t) & (base_csv["method"] == m)]
                 if len(b):
                     b = b.iloc[0]

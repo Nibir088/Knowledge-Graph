@@ -9,7 +9,9 @@ the same folds as step 1):
                     the vote's share and number of neighbours, and the two predicted classes. Vote when p > 0.5.
   stats:<block>     correction model on log p_AlphaEarth + one block of statistics (evidence.py)
   stats:none        the same model with no block (control: refitting alone; should be close to aef)
-  stats:all         all blocks together
+  stats:<path> 1-k  the first k hops of one path together (adjacency 1-2, 1-3; water 1-2, 1-3; area 1-2)
+  stats:hop1        every first hop + delivery + facts (what the first version used)
+  stats:all         all blocks together (every hop)
 Correction model (--model): mlp = log p + block -> 64 -> 64 -> classes (ReLU), Adam, early stopping on a random
 10% of the fit rows; lr = logistic regression. No class weighting.
 A block's gain = its macro-F1 minus stats:none.
@@ -26,7 +28,7 @@ import torch
 import torch.nn as nn
 
 from .context import Context
-from .evidence import BLOCKS, block_matrix, label_shares
+from .evidence import BLOCKS, CHAINS, HOP1, block_matrix, label_shares
 
 
 def f1s(y, p, C):
@@ -136,7 +138,7 @@ def run_baselines(work, model="mlp", device=None, log=print):
         if ctx is None:
             ids = d["id"].reset_index(drop=True)
             ctx = Context(Path(st["graph"]), ids, d["year"].values, log)
-            facts = {"water_right": ctx.water_right(), "catchment": ctx.catchment_facts()}
+            facts = {"water_facts": ctx.water_right(), "catchment": ctx.catchment_facts()}
             order = d["id"].values
         d = d.set_index("id").loc[order]
         pcols = [c for c in d.columns if c.startswith("p_")]
@@ -176,15 +178,21 @@ def run_baselines(work, model="mlp", device=None, log=print):
             if fr.sum() > 10 and len(np.unique(target[fr])) == 2 and hold.any():
                 take[hold] = fit_lr(F[fr], target[fr], 2, device=device)(F[hold])[:, 1] > 0.5
         score("selector", np.where(take, vote, p0), has)
-        for name in ["none"] + BLOCKS + ["all"]:
-            if name == "none":
-                X, cover = base, np.ones(len(y), bool)
-            elif name == "all":
-                X, cover = np.hstack([base] + [block_matrix(b, shares, facts) for b in BLOCKS]), np.ones(len(y), bool)
+        sets = {"none": [], **{b: [b] for b in BLOCKS}}
+        for path, chain in CHAINS.items():
+            for k in range(2, len(chain) + 1):
+                sets[f"{path} 1-{k}"] = chain[:k]
+        sets["hop1"], sets["all"] = HOP1, BLOCKS
+        for name, use in sets.items():
+            X = np.hstack([base] + [block_matrix(b, shares, facts) for b in use])
+            lab = [b for b in use if b in shares]
+            if name in ("none", "hop1", "all") or not use:
+                cover = np.ones(len(y), bool)
+            elif lab:
+                cover = np.any([shares[b][1] > 0 for b in lab], 0)
             else:
-                B = block_matrix(name, shares, facts)
-                X = np.hstack([base, B])
-                cover = shares[name][1] > 0 if name in shares else (B[:, 0] > 0 if name == "water_right" else B[:, -1] == 0)
+                B = facts[use[0]]
+                cover = B[:, 0] > 0 if use[0] == "water_facts" else B[:, -1] == 0
             Q = np.zeros_like(P)
             for k in np.unique(fold):
                 fit_rows, hold = ok & (fold != k), fold == k
@@ -199,14 +207,23 @@ def run_baselines(work, model="mlp", device=None, log=print):
             g = f"{r['macro_f1'] - ref:+.3f}" if m.startswith("stats:") and m != "stats:none" else ""
             L.append(f"| {m} | {r['accuracy']:.3f} | {r['macro_f1']:.3f} | {g} | {r['flips']:,} ({r['right']:,} / "
                      f"{r['wrong']:,}) | {r['coverage']:.1%} |")
-        cols = ("aef", "vote_adjacent", "selector", "stats:none", "stats:all")
+        L += ["", "Do further hops help? macro-F1 of the correction model (gain over the line above):", "",
+              "| path | hop 1 | hops 1-2 | hops 1-3 |", "|---|---:|---:|---:|"]
+        for path, chain in CHAINS.items():
+            v = [R.loc[f"stats:{chain[0]}", "macro_f1"]] + [R.loc[f"stats:{path} 1-{k}", "macro_f1"]
+                                                           for k in range(2, len(chain) + 1)]
+            cells = [f"{v[0]:.3f}"] + [f"{v[i]:.3f} ({v[i] - v[i - 1]:+.3f})" for i in range(1, len(v))]
+            L.append(f"| {path} | " + " | ".join(cells + [""] * (3 - len(cells))) + " |")
+        a1, aa = R.loc["stats:hop1", "macro_f1"], R.loc["stats:all", "macro_f1"]
+        L.append(f"| every path | {a1:.3f} (stats:hop1) | {aa:.3f} (stats:all, {aa - a1:+.3f}) | |")
+        cols = ("aef", "vote_adjacent", "selector", "stats:none", "stats:hop1", "stats:all")
         L += ["", "F1 per class:", "", "| class | n | " + " | ".join(cols) + " |", "|---|---:|" + "---:|" * len(cols)]
         Fc = {m: f1s(y[ok], res[m][ok], C) for m in cols}
         for c, name in enumerate(classes):
             L.append(f"| {name} | {int((y[ok] == c).sum()):,} | " + " | ".join(f"{Fc[m][c]:.3f}" for m in cols) + " |")
         L.append("")
         log(f"[baselines {t}] macro-F1: aef {R.loc['aef', 'macro_f1']:.3f}, vote {R.loc['vote_adjacent', 'macro_f1']:.3f}, "
-            f"selector {R.loc['selector', 'macro_f1']:.3f}, stats:none {ref:.3f}, stats:all {R.loc['stats:all', 'macro_f1']:.3f}")
+            f"selector {R.loc['selector', 'macro_f1']:.3f}, stats:none {ref:.3f}, stats:hop1 {R.loc['stats:hop1', 'macro_f1']:.3f}, stats:all {R.loc['stats:all', 'macro_f1']:.3f}")
     pd.DataFrame(rows).to_csv(work / "baselines.csv", index=False)
     (work / "baselines.md").write_text("\n".join(L) + "\n")
     log(f"[baselines] {work / 'baselines.md'}")

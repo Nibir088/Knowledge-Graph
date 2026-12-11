@@ -1,5 +1,22 @@
-"""Graph lookups for a list of field-years: partners (adjacent, HUC12, place of use, delivery area) and facts.
-No labels are read here.
+"""Graph lookups for a list of field-years: partners (adjacency rings, water network, delivery area, HUC12 / HUC10)
+and facts. No labels are read here. All partners are field-years of the list (the training field-years) and of the
+SAME year; the field itself is never its own partner.
+
+Partners (multi-hop)
+  adjacency ring 1   fields sharing a boundary (adjacent_to)
+  adjacency ring 2   fields exactly 2 adjacent_to steps away (neighbours of neighbours, not ring 1)
+  adjacency ring 3   fields exactly 3 steps away (not ring 1 or 2). The rings move only through the listed
+                     field-years (the training subgraph).
+  place_of_use       fields covered by the same place-of-use polygon(s)          PlaceOfUse -covers-> Field
+  same_right         fields covered by ANY place of use of the same water right(s)
+                     Field <-covers- PlaceOfUse <-used_on- WaterRight -used_on-> PlaceOfUse -covers-> Field
+  same_source        fields under ANY water right fed by the same ACTIVE diversion point(s)
+                     ... WaterRight <-under_right- DiversionPoint -under_right-> WaterRight ...
+  delivery           fields in the same canal delivery area(s)
+  huc12, huc10       fields in the same HUC12 / HUC10 (HUC10 = first 10 digits of the HUC12 code)
+  The water and area groups include the closer hops (same_right includes place_of_use where that place of use has
+  a water right; huc10 includes huc12);
+  the adjacency rings do not.
 
 Spatial (from the AlphaEarth predictions of OTHER fields of the same year; the field itself is left out)
   adjacent     mean predicted probabilities of the fields sharing a boundary (adjacent_to), + how many
@@ -46,24 +63,33 @@ def node(graph: Path, t: str, cols) -> pd.DataFrame:
 
 def pair_mean(i, j, P, N):
     """mean of P[j] over the partners j of each i (rows with no partner: 0), and the partner count."""
-    S = np.zeros((N, P.shape[1]))
-    np.add.at(S, i, P[j])
     n = np.bincount(i, minlength=N).astype(float)
+    S = np.stack([np.bincount(i, weights=P[j, c], minlength=N) for c in range(P.shape[1])], 1)
     return S / np.maximum(n, 1)[:, None], n
 
 
 def group_mean(r, key, P, N):
     """mean of P over the OTHER members of each group (r = member rows, key = group|year); a row in several
-    groups gets the mean over all their other members."""
-    codes, g = np.unique(key, return_inverse=True)
-    G = np.zeros((len(codes), P.shape[1]))
-    np.add.at(G, g, P[r])
-    cnt = np.bincount(g, minlength=len(codes)).astype(float)
+    groups gets the mean over all their other members (a member shared by two groups counts twice)."""
+    g, codes = pd.factorize(pd.Series(key))
+    G = len(codes)
+    rg = np.unique(np.asarray(r, np.int64) * G + g)            # a row counts once per group
+    r, g = rg // G, rg % G
+    cnt = np.bincount(g, minlength=G).astype(float)
+    n = np.bincount(r, weights=cnt[g] - 1, minlength=N)
     S = np.zeros((N, P.shape[1]))
-    np.add.at(S, r, G[g] - P[r])
-    n = np.zeros(N)
-    np.add.at(n, r, cnt[g] - 1)
+    for c in range(P.shape[1]):
+        tot = np.bincount(g, weights=P[r, c], minlength=G)
+        S[:, c] = np.bincount(r, weights=tot[g] - P[r, c], minlength=N)
     return S / np.maximum(n, 1)[:, None], n
+
+
+def _expand(fi, fm, indptr, nbr):
+    """for each pair (fi, fm): pairs (fi, every neighbour of fm)."""
+    deg = indptr[fm + 1] - indptr[fm]
+    first = np.repeat(np.cumsum(deg) - deg, deg)
+    pos = np.repeat(indptr[fm], deg) + np.arange(deg.sum()) - first
+    return np.repeat(fi, deg), nbr[pos]
 
 
 def priority_year(p) -> float:
@@ -82,7 +108,10 @@ class Context:
         a = edges(g, "adjacent_to", "field", "field")
         a = a[a["src"].isin(self.row.index) & a["dst"].isin(self.row.index)]
         s, d = self.row.loc[a["src"]].values, self.row.loc[a["dst"]].values
-        self.adj = (np.r_[s, d], np.r_[d, s])
+        keep = (years[s] == years[d]) & (s != d)
+        s, d = s[keep], d[keep]
+        c = np.unique(np.r_[s.astype(np.int64) * self.N + d, d.astype(np.int64) * self.N + s])
+        self.adj = (c // self.N, c % self.N)
         cf = edges(g, "contains", "catchment", "field").drop_duplicates("dst").set_index("dst")["src"]
         hc = edges(g, "contains", "huc12", "catchment").drop_duplicates("dst").set_index("dst")["src"]
         self.catchment = ids.map(cf).values
@@ -108,10 +137,49 @@ class Context:
         out["delivery"] = group_mean(*self._groups(self.da), P, self.N)
         return out
 
+    def adjacency_rings(self, hops=3) -> dict:
+        """{1: (i, j), 2: (i, j), ...}: pairs of rows exactly h adjacent_to steps apart."""
+        N = self.N
+        i, j = self.adj
+        indptr = np.r_[0, np.cumsum(np.bincount(i, minlength=N))]      # self.adj is sorted by i
+        seen = np.union1d(i * N + j, np.arange(N, dtype=np.int64) * (N + 1))
+        rings, fi, fm = {1: (i, j)}, i, j
+        for h in range(2, hops + 1):
+            a, b = _expand(fi, fm, indptr, j)
+            c = np.unique(a * N + b)
+            c = c[~np.isin(c, seen, assume_unique=True)]
+            seen = np.union1d(seen, c)
+            fi, fm = c // N, c % N
+            rings[h] = (fi, fm)
+        return rings
+
+    def active_points(self) -> pd.DataFrame:
+        dp = node(self.graph, "diversion_point", ["id", "STATUS", "TYPE", "PRIORITY"])
+        return dp[~dp["STATUS"].fillna("").isin(INACTIVE) & (dp["TYPE"] != "Abandonded Well")]
+
+    def groups(self) -> dict:
+        """{name: (member rows, group key)} for place_of_use, same_right, same_source, delivery, huc12, huc10."""
+        g, yr = self.graph, self.years.astype(str)
+        out = {"place_of_use": self._groups(self.pou)}
+        fp = pd.DataFrame({"r": self.row.loc[self.pou["dst"]].values, "pou": self.pou["src"].values})
+        uo = edges(g, "used_on", "water_right", "place_of_use").rename(columns={"src": "right", "dst": "pou"})
+        fr = fp.merge(uo, on="pou")[["r", "right"]].drop_duplicates()
+        out["same_right"] = (fr["r"].values, fr["right"].astype(str).values + "|" + yr[fr["r"].values])
+        ur = edges(g, "under_right", "diversion_point", "water_right").rename(columns={"src": "point", "dst": "right"})
+        ur = ur[ur["point"].isin(self.active_points()["id"])]
+        fs = fr.merge(ur, on="right")[["r", "point"]].drop_duplicates()
+        out["same_source"] = (fs["r"].values, fs["point"].astype(str).values + "|" + yr[fs["r"].values])
+        out["delivery"] = self._groups(self.da)
+        has = np.array([isinstance(h, str) for h in self.huc12])
+        r = np.flatnonzero(has)
+        h12 = self.huc12[has].astype(str)
+        out["huc12"] = (r, h12 + "|" + yr[r])
+        out["huc10"] = (r, np.array([h[:16] for h in h12]) + "|" + yr[r])      # "huc12:" + 10 digits
+        return out
+
     def water_right(self) -> np.ndarray:
         g = self.graph
-        dp = node(g, "diversion_point", ["id", "STATUS", "TYPE", "PRIORITY"])
-        dp = dp[~dp["STATUS"].fillna("").isin(INACTIVE) & (dp["TYPE"] != "Abandonded Well")]
+        dp = self.active_points()
         dp = dp.assign(prio=dp["PRIORITY"].map(priority_year), surface=dp["TYPE"].isin(SURFACE),
                        well=dp["TYPE"].isin(WELL))
         ur = edges(g, "under_right", "diversion_point", "water_right").merge(dp, left_on="src", right_on="id")
