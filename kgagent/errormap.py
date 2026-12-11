@@ -1,16 +1,19 @@
 """Map of the AlphaEarth prediction errors with the field's shape and its network: are the errors clustered?
 
-    python -m kgagent map --work graph_UT_state/splits/huc8/agent --task crop --source oof --year 2023 --huc8 16020204
+    python -m kgagent map --work graph_UT_state/splits/huc8/agent --source oof --year 2023 --huc8 16020204
 
 Prediction shown: the BASE AlphaEarth prediction (no network, no agent).
   --source oof   training field-years, out-of-fold AlphaEarth prediction (<work>/oof_<task>.parquet)
   --source test  test field-years, AlphaEarth prediction of the kgclassify model (<pred>/pred_<task>.parquet)
 Region (one of): --huc8 CODE (8 digits) | --county NAME | --basin NAME; one --year. Only agricultural field-years.
+Tasks: crop, irrigation and fallow by default (--task to choose); each task has its own field layers and its own
+catchment / HUC12 error-rate layers; the hover shows every task.
 
 Layers (each can be switched on / off; hover for details)
-  fields            green = predicted class is the true class, red = wrong, grey outline = no prediction in this
-                    source (another split). Hover: actual, predicted, confidence, second choice; size and shape;
-                    catchment (with its mean annual rain and max elevation), HUC12, place(s) of use and their water
+  fields            per task: green = predicted class is the true class, red = wrong; grey outline = no prediction
+                    in this source (another split). Hover, per task: actual -> predicted (confidence) OK / WRONG and
+                    the second choice; size and shape;
+                    catchment (with its mean annual rain and max elevation in m), HUC12, place(s) of use and their water
                     rights, delivery area.
   catchments        NHDPlus catchments of the region's fields, shaded by the error rate of their fields (white 0% ->
                     red 100%; outline only when fewer than 3 predicted fields). Hover: rain, temperature, elevation,
@@ -23,8 +26,8 @@ Layers (each can be switched on / off; hover for details)
   streams           NHDPlus flowlines of the region's catchments (hover: name, stream order)
 Field shape (computed in EPSG:5070, metres): acres, perimeter, compactness = 4 pi area / perimeter^2 (1 = circle,
 near 0 = thin or irregular), elongation = long / short side of the minimum rotated rectangle, parts = polygon parts.
-The box at the top left gives the error rate overall, by field size and by compactness.
-Writes <work>/map_<task>_<source>_<year>_<region>.html (open it in a browser).
+The box at the top left gives the error rate per task: overall, by field size and by compactness.
+Writes <work>/map_<source>_<year>_<region>.html (open it in a browser).
 """
 from __future__ import annotations
 
@@ -98,7 +101,8 @@ def to_map(g: gpd.GeoDataFrame, tol_m=0.0) -> gpd.GeoDataFrame:
     g = g[~g.geometry.is_empty]
     for c in g.columns:
         if c != "geometry":
-            g[c] = g[c].map(lambda v: f"{v:.3g}" if isinstance(v, (float, np.floating)) and pd.notna(v) else
+            g[c] = g[c].map(lambda v: (f"{v:,.0f}" if abs(v) >= 100 else f"{v:.3g}")
+                            if isinstance(v, (float, np.floating)) and pd.notna(v) else
                             ("" if v is None or (isinstance(v, float) and np.isnan(v)) else str(v)))
     return g
 
@@ -120,13 +124,19 @@ def add_layer(m, g, name, style, fields, show=False, marker=None):
     fg.add_to(m)
 
 
-def run_map(work, task, source, year, huc8=None, county=None, basin=None, out=None, log=print):
+TASK_ORDER = ["crop", "irrigation", "fallow"]
+
+
+def run_map(work, tasks, source, year, huc8=None, county=None, basin=None, out=None, log=print):
     import folium
 
     work = Path(work)
     if sum(x is not None for x in (huc8, county, basin)) != 1:
         raise SystemExit("map: give exactly one of --huc8, --county, --basin")
-    pred, graph = predictions(work, task, source)
+    tasks = [t for t in TASK_ORDER if t in tasks] + [t for t in tasks if t not in TASK_ORDER]
+    preds = {}
+    for t in tasks:
+        preds[t], graph = predictions(work, t, source)
 
     # ---- fields of the region and year
     f = read_nodes(graph, "field", ["id", "year", "geometry", "Landuse", "County", "Basin", "Acres", "Description"])
@@ -143,11 +153,17 @@ def run_map(work, task, source, year, huc8=None, county=None, basin=None, out=No
         f = f[f["huc12_id"].astype(str).str[6:14] == str(huc8)]          # "huc12:" + 12 digits
     if not len(f):
         raise SystemExit("map: no agricultural field of that region and year")
-    f = f.merge(pred, on="id", how="left")
-    has = f["pred"].notna().values
-    same = (f["pred"].astype(object).fillna("") == f["true"].astype(object).fillna("")).values
-    f["status"] = np.where(~has, "no prediction (other split)", np.where(same, "correct", "error"))
-    f["err"] = np.where(has, ~same, np.nan)
+    f = f.reset_index(drop=True)
+    has_any = np.zeros(len(f), bool)
+    for t in tasks:
+        d = f[["id"]].merge(preds[t], on="id", how="left")
+        has = d["pred"].notna().values
+        same = (d["pred"].astype(object).fillna("") == d["true"].astype(object).fillna("")).values
+        f[f"{t}_status"] = np.where(~has, "", np.where(same, "correct", "error"))
+        f[f"{t}_err"] = np.where(has, ~same, np.nan)
+        f[t] = [("" if not h else f"{a} -> {p} ({c:.2f}) {'OK' if ok else 'WRONG'}; 2nd {s2} ({c2:.2f})")
+                for h, a, p, c, ok, s2, c2 in zip(has, d["true"], d["pred"], d["conf"], same, d["second"], d["p_second"])]
+        has_any |= has
     f = pd.concat([f, shape_metrics(f)], axis=1)
 
     # ---- network around the fields
@@ -172,12 +188,6 @@ def run_map(work, task, source, year, huc8=None, county=None, basin=None, out=No
                 "StreamOrde"]
     cat = read_nodes(graph, "catchment", cat_cols, set(f["catchment"].dropna()))
     h12 = read_nodes(graph, "huc12", ["id", "geometry", "name", "huc12", "areaacres"], set(f["huc12_id"].dropna()))
-    for g, key in ((cat, "catchment"), (h12, "huc12_id")):
-        if g is None:
-            continue
-        s = f.groupby(key).agg(fields=("id", "size"), predicted=("err", "count"), errors=("err", "sum"))
-        s["error_rate"] = s["errors"] / s["predicted"].replace(0, np.nan)
-        g[["fields", "predicted", "errors", "error_rate"]] = s.reindex(g["id"]).values
     if cat is not None:
         f = f.merge(cat.drop(columns="geometry").add_prefix("c_"), left_on="catchment", right_on="c_id", how="left")
     if h12 is not None:
@@ -191,52 +201,67 @@ def run_map(work, task, source, year, huc8=None, county=None, basin=None, out=No
     if cat is not None and "NHDPlusID" in cat:
         fl = read_nodes(graph, "flowline", ["id", "geometry", "NHDPlusID", "GNIS_Name", "StreamOrde", "ftype_name"])
         fl = fl[fl["NHDPlusID"].isin(set(cat["NHDPlusID"]))] if fl is not None else None
-
-    n, ne = int(has.sum()), int((f["status"] == "error").sum())
-    log(f"[map] {len(f):,} fields; {n:,} with a {source} prediction; error rate {ne / max(n, 1):.1%}; "
-        f"{0 if cat is None else len(cat):,} catchments, {0 if pou is None else len(pou):,} places of use, "
+    rates = {t: {k: int((f[f"{t}_status"] == k).sum()) for k in ("correct", "error")} for t in tasks}
+    log(f"[map] {len(f):,} fields; " + "; ".join(f"{t}: {r['error']:,} / {r['correct'] + r['error']:,} wrong"
+                                                  for t, r in rates.items()) +
+        f"; {0 if cat is None else len(cat):,} catchments, {0 if pou is None else len(pou):,} places of use, "
         f"{0 if dp is None else len(dp):,} diversion points")
 
-    # ---- summary: error rate by size and compactness
-    pr = f[has]
-
+    # ---- summary: error rate by size and compactness, one column per task
     def by(col, bins, fmt):
-        cut = pd.cut(pr[col], bins, right=False)
-        t = pr.groupby(cut, observed=True)["err"].agg(["mean", "size"])
-        return "".join(f"<tr><td>{fmt(iv)}</td><td>{int(r['size']):,}</td><td>{r['mean']:.0%}</td></tr>"
-                       for iv, r in t.iterrows())
+        cut = pd.cut(f[col], bins, right=False)
+        rows = []
+        for iv in cut.cat.categories:
+            sel = (cut == iv).values
+            if not sel.any():
+                continue
+            cells = []
+            for t in tasks:
+                e = f.loc[sel, f"{t}_err"].dropna()
+                cells.append(f"<td>{e.mean():.0%} <span style='color:#777'>({len(e):,})</span></td>" if len(e) else "<td></td>")
+            rows.append(f"<tr><td>{fmt(iv)}</td>{''.join(cells)}</tr>")
+        return "".join(rows)
 
+    head_row = "".join(f"<th>{t}</th>" for t in tasks)
+    total_row = "".join(f"<td><b>{r['error'] / max(r['correct'] + r['error'], 1):.0%}</b> "
+                        f"<span style='color:#777'>({r['correct'] + r['error']:,})</span></td>" for r in rates.values())
     size_rows = by("acres_calc", SIZE_BINS, lambda iv: f"{iv.left:g}-{iv.right:g} ac" if np.isfinite(iv.right)
                    else f"&ge;{iv.left:g} ac")
     comp_rows = by("compactness", COMPACT_BINS, lambda iv: f"{iv.left:.2f}-{min(iv.right, 1):.2f}")
 
     # ---- map
-    cols = ["id", "status", "true", "pred", "conf", "second", "p_second", "acres_calc", "perimeter_m", "compactness",
-            "elongation", "parts", "Description", "catchment", "c_precip_mm_yr", "c_MaxElevSmo", "huc12", "place_of_use",
+    if "c_MaxElevSmo" in f:
+        f["c_MaxElevSmo"] = f["c_MaxElevSmo"] / 100                   # NHDPlus: centimetres -> metres
+    cols = ["id", *tasks, *[f"{t}_status" for t in tasks], "acres_calc", "perimeter_m", "compactness", "elongation",
+            "parts", "Description", "catchment", "c_precip_mm_yr", "c_MaxElevSmo", "huc12", "place_of_use",
             "water_rights", "delivery_area", "geometry"]
     fm = to_map(gpd.GeoDataFrame(f[[k for k in cols if k in f.columns]], geometry="geometry", crs=f.crs).rename(
-        columns={"true": "actual", "pred": "predicted", "conf": "confidence", "acres_calc": "acres",
-                 "c_precip_mm_yr": "rain_mm_yr", "c_MaxElevSmo": "max_elev_cm"}))
-    fm["second choice"] = [f"{s} ({p})" if s else "" for s, p in zip(fm["second"], fm["p_second"])]
+        columns={"acres_calc": "acres", "c_precip_mm_yr": "rain_mm_yr", "c_MaxElevSmo": "max_elev_m"}), tol_m=0.5)
     c = shapely.centroid(shapely.union_all(f.to_crs(4326).geometry.values))
     m = folium.Map(location=[c.y, c.x], zoom_start=12, tiles=None, control_scale=True, prefer_canvas=True)
     folium.TileLayer(tiles=ESRI, attr="Esri World Imagery", name="Satellite (Esri)", max_zoom=20).add_to(m)
     folium.TileLayer("OpenStreetMap", name="Streets (OSM)", show=False).add_to(m)
 
-    # network layers first (below the fields)
-    for g, name, flds in ((h12, "HUC12: error rate", ["name", "huc12", "fields", "predicted", "errors", "error_rate"]),
-                          (cat, "catchments: error rate", ["id", "fields", "predicted", "errors", "error_rate",
-                                                           "precip_mm_yr", "temp_c_yr", "MaxElevSmo", "Slope",
-                                                           "StreamOrde", "AreaSqKm"])):
+    # network layers first (below the fields): error rate per catchment / HUC12, one layer per task
+    for g, key, name, flds in ((h12, "huc12_id", "HUC12", ["name", "huc12", "fields", "predicted", "errors", "error_rate"]),
+                               (cat, "catchment", "catchments", ["id", "fields", "predicted", "errors", "error_rate",
+                                                                 "precip_mm_yr", "temp_c_yr", "MaxElevSmo", "Slope",
+                                                                 "StreamOrde", "AreaSqKm"])):
         if g is None:
             continue
-        rate = pd.Series(np.where(g["predicted"].fillna(0).astype(float) >= 3, g["error_rate"].astype(float), np.nan),
-                         index=g["id"].values)
-        g = g.assign(error_rate=[f"{r:.0%}" if pd.notna(r) else "" for r in rate.values])
-        style = (lambda x, rate=rate: {"color": "#111827", "weight": 1,
-                                       "fillColor": shade(rate.get(x["properties"]["id"])),
-                                       "fillOpacity": 0.0 if pd.isna(rate.get(x["properties"]["id"])) else 0.45})
-        add_layer(m, to_map(g.drop(columns=[c for c in ("NHDPlusID",) if c in g]), tol_m=5), name, style, flds)
+        for t in tasks:
+            st = f.groupby(key).agg(fields=("id", "size"), predicted=(f"{t}_err", "count"), errors=(f"{t}_err", "sum"))
+            st = st.reindex(g["id"])
+            rnum = np.where(st["predicted"].fillna(0).values >= 3, st["errors"].values / np.maximum(
+                st["predicted"].fillna(0).values, 1), np.nan)
+            rate = pd.Series(rnum, index=g["id"].values)
+            gg = g.assign(fields=st["fields"].values, predicted=st["predicted"].values, errors=st["errors"].values,
+                          error_rate=[f"{r:.0%}" if pd.notna(r) else "" for r in rnum])
+            style = (lambda x, rate=rate: {"color": "#111827", "weight": 1,
+                                           "fillColor": shade(rate.get(x["properties"]["id"])),
+                                           "fillOpacity": 0.0 if pd.isna(rate.get(x["properties"]["id"])) else 0.45})
+            add_layer(m, to_map(gg.drop(columns=[c for c in ("NHDPlusID",) if c in gg]), tol_m=5),
+                      f"{name}: {t} error rate", style, flds)
     add_layer(m, to_map(pou, tol_m=2) if pou is not None else None, "places of use",
               lambda _: {"color": "#3b82f6", "weight": 1.5, "fillOpacity": 0.05}, ["id", "WRNUMS", "POU_TYPE", "ACRES",
                                                                                     "SOURCE"])
@@ -254,26 +279,29 @@ def run_map(work, task, source, year, huc8=None, county=None, basin=None, out=No
                       ["WRNUM", "TYPE", "STATUS", "PRIORITY", "USES", "SOURCE", "CFS", "ACFT"],
                       marker=folium.CircleMarker(radius=4))
 
-    fields_hover = ["id", "status", "actual", "predicted", "confidence", "second choice", "Description", "acres",
-                    "perimeter_m", "compactness", "elongation", "parts", "catchment", "rain_mm_yr", "max_elev_cm", "huc12",
-                    "place_of_use",
-                    "water_rights", "delivery_area"]
-    for status, col in (("correct", GREEN), ("error", RED), ("no prediction (other split)", GREY)):
-        add_layer(m, fm[fm["status"] == status], f"fields: {status}",
-                  lambda _, col=col: {"color": col, "weight": 1.2, "fillColor": col,
-                                      "fillOpacity": 0.0 if col == GREY else 0.45}, fields_hover, show=True)
+    fields_hover = ["id", *tasks, "Description", "acres", "perimeter_m", "compactness", "elongation", "parts",
+                    "catchment", "rain_mm_yr", "max_elev_m", "huc12", "place_of_use", "water_rights", "delivery_area"]
+    add_layer(m, fm[~has_any], "fields: no prediction (other split)",
+              lambda _: {"color": GREY, "weight": 1.2, "fillOpacity": 0.0}, fields_hover, show=True)
+    for i, t in enumerate(tasks):
+        for status, col in (("correct", GREEN), ("error", RED)):
+            add_layer(m, fm[fm[f"{t}_status"] == status], f"fields: {t} {status}",
+                      lambda _, col=col: {"color": col, "weight": 1.2, "fillColor": col, "fillOpacity": 0.45},
+                      fields_hover, show=(i == 0))
 
     region = huc8 or county or basin
     box = (f"<div style='position:fixed;top:10px;left:50px;z-index:9999;background:white;padding:6px 10px;"
            f"border:1px solid #999;font:12px sans-serif;max-height:85vh;overflow:auto'>"
-           f"<b>{task}</b> &middot; base AlphaEarth &middot; {source} &middot; {year} &middot; {region}<br>"
-           f"<span style='color:{GREEN}'>&#9632;</span> correct {n - ne:,} &nbsp; "
-           f"<span style='color:{RED}'>&#9632;</span> error {ne:,} ({ne / max(n, 1):.1%})"
-           f"<table style='margin-top:4px'><tr><th>size</th><th>n</th><th>error</th></tr>{size_rows}</table>"
-           f"<table style='margin-top:4px'><tr><th>compactness</th><th>n</th><th>error</th></tr>{comp_rows}</table>"
-           f"<div style='color:#555'>compactness 1 = circle; near 0 = thin / irregular</div></div>")
+           f"<b>base AlphaEarth</b> &middot; {source} &middot; {year} &middot; {region}<br>"
+           f"<span style='color:{GREEN}'>&#9632;</span> correct &nbsp; <span style='color:{RED}'>&#9632;</span> error "
+           f"&nbsp; (switch tasks in the layer list; only {tasks[0]} is on at start)"
+           f"<table style='margin-top:4px'><tr><th>error rate</th>{head_row}</tr><tr><td>all fields</td>{total_row}</tr>"
+           f"<tr><th colspan='{len(tasks) + 1}' style='text-align:left'>by size</th></tr>{size_rows}"
+           f"<tr><th colspan='{len(tasks) + 1}' style='text-align:left'>by compactness</th></tr>{comp_rows}</table>"
+           f"<div style='color:#555'>(n) = fields with a prediction; compactness 1 = circle, near 0 = thin / irregular"
+           f"</div></div>")
     m.get_root().html.add_child(folium.Element(box))
     folium.LayerControl(collapsed=False).add_to(m)
-    out = Path(out) if out else work / f"map_{task}_{source}_{year}_{str(region).replace(' ', '_')}.html"
+    out = Path(out) if out else work / f"map_{source}_{year}_{str(region).replace(' ', '_')}.html"
     m.save(str(out))
     log(f"[map] {out}")
