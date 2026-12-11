@@ -453,17 +453,17 @@ def build_netfeat(graph, out, log=print) -> Path:
         log("[netfeat] season: no et_m / ndvi_m on Field nodes and no features/season_fields_*.parquet, group skipped")
 
     # ---- missing values: median + flag
-    T = pd.DataFrame(X)
-    for c in list(T.columns):
-        v = T[c].replace([np.inf, -np.inf], np.nan)
+    out_cols = {"id": f["id"].values, "year": years}
+    flags = {}
+    for c in list(X):
+        v = pd.Series(X[c]).replace([np.inf, -np.inf], np.nan)
         if v.isna().any():
             g_ = next(k for k, cols in groups.items() if c in cols)
-            T[f"{c}_na"] = v.isna().astype(float)
+            flags[f"{c}_na"] = v.isna().astype(np.float32).values
             groups[g_].append(f"{c}_na")
             v = v.fillna(v.median() if v.notna().any() else 0.0)
-        T[c] = v.astype(np.float32)
-    T.insert(0, "year", years)
-    T.insert(0, "id", f["id"].values)
+        out_cols[c] = v.astype(np.float32).values
+    T = pd.DataFrame({**out_cols, **flags})       # built at once (no fragmented frame)
     p = out / "netfeat.parquet"
     T.to_parquet(p, index=False)
     (out / "netfeat_groups.json").write_text(json.dumps(groups, indent=1))
