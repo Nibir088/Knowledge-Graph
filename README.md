@@ -27,6 +27,7 @@ pip install -r requirements.txt
 | 3 Use | `export_neo4j.py` | `<graph>/neo4j/` (CSV + import command + `queries.cypher`) |
 | | `map_utah_simple.py` | `<graph>/map_<huc12>.html` |
 | | `field_pixels.py` | `<graph>/features/`: AlphaEarth, TESSERA, NAIP per field pixel |
+| | `field_season.py` | `<graph>/features/season_fields_<y>.parquet`: monthly ET (OpenET) and NDVI (Sentinel-2) per field-year |
 
 Whole state:
 
@@ -125,6 +126,20 @@ python scripts/field_pixels.py naip --graph graph_UT_state
 
 Pixel tables hold `field, x, y, epsg` and the values; `<source>_fields_<year>.parquet` counts pixels per field.
 Read one source as a table: `pyarrow.dataset.dataset("graph_UT_state/features/aef", partitioning="hive")`.
+
+## Field season (`field_season.py`)
+
+One row per agricultural field-year: the field's own monthly evapotranspiration (OpenET ensemble, mm) and NDVI
+(Sentinel-2, clouds removed with Cloud Score+), April..October of the same year, mean over the polygon (Earth Engine
+reduceRegions, batches of 500 fields). `--check` prints what the collections hold and 5 fields: run it first.
+
+```bash
+python scripts/field_season.py --graph graph_UT_state --ee-project <project> --check
+python scripts/field_season.py --graph graph_UT_state --ee-project <project> --workers 8
+```
+
+Output `<graph>/features/season/year=<y>/*.parquet` (per batch, a stopped run continues) and
+`season_fields_<y>.parquet` (field, et_m04..et_m10, ndvi_m04..ndvi_m10). `kgagent netfeat` uses them as group `season`.
 
 ## Pilot numbers
 

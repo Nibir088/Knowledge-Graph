@@ -30,6 +30,12 @@ representative point; "active" diversion point = STATUS not in context.INACTIVE 
                March and September storage / capacity, March storage / average; the 3 nearest stream gauges:
                mean acre-feet this year / gauge mean; junior x dry = (earliest priority year - 1900) / 100 x
                (1 - snow ratio) and x (1 - rain ratio)
+  season       only when <graph>/features/season_fields_<year>.parquet exist (scripts/field_season.py): the field's
+               own monthly ET (OpenET, mm) and NDVI (Sentinel-2) of the SAME year, April..October; ET total, share
+               of ET in the last 3 months; NDVI peak, peak month, peak - lowest, mean, last 2 months / peak,
+               number of month-to-month drops > 0.15 (cuts, harvest), number of months with NDVI > 0.5.
+               Satellite measurements, not labels. Note: AlphaEarth is itself learned from a year of satellite
+               images, so part of this is already inside it; ET (thermal) is the newer part.
 A missing value is filled with the column median and gets a 0/1 column <name>_na.
 writes <out>/netfeat.parquet (id, year, features) and <out>/netfeat_groups.json (group -> columns)
 """
@@ -359,6 +365,41 @@ def build_netfeat(graph, out, log=print) -> Path:
     add("supply_year", "junior_x_low_snow", junior * (1 - np.nan_to_num(snow, nan=1.0)))
     add("supply_year", "junior_x_low_rain", junior * (1 - np.nan_to_num(rain, nan=1.0)))
     log("[netfeat] supply of the year")
+
+    # ---- season of the field (scripts/field_season.py: monthly OpenET ET and Sentinel-2 NDVI, same year)
+    sp = sorted((graph / "features").glob("season_fields_*.parquet"))
+    if sp:
+        S = pd.concat([pd.read_parquet(p) for p in sp], ignore_index=True).drop_duplicates("field").set_index("field")
+        S = S.reindex(f["id"].values)
+        et = sorted(c for c in S.columns if c.startswith("et_m"))
+        nd = sorted(c for c in S.columns if c.startswith("ndvi_m"))
+        for c in et + nd:
+            add("season", c, S[c].values)
+        if et:
+            E = S[et].values.astype(float)
+            add("season", "et_total", np.where(np.isnan(E).all(1), np.nan, np.nansum(E, 1)))
+            add("season", "et_late_share", np.nansum(E[:, -3:], 1) / np.where(np.nansum(E, 1) > 0, np.nansum(E, 1), np.nan))
+        if nd:
+            V = S[nd].values.astype(float)
+            ok = ~np.isnan(V).all(1)
+            peak = np.full(N, np.nan)
+            peak[ok] = np.nanmax(V[ok], 1)
+            month = np.full(N, np.nan)
+            month[ok] = np.array([int(c[-2:]) for c in nd])[np.nanargmax(V[ok], 1)]
+            low = np.full(N, np.nan)
+            low[ok] = np.nanmin(V[ok], 1)
+            add("season", "ndvi_peak", peak)
+            add("season", "ndvi_peak_month", month)
+            add("season", "ndvi_amplitude", peak - low)
+            add("season", "ndvi_mean", np.where(ok, np.nanmean(np.where(ok[:, None], V, 0), 1), np.nan))
+            add("season", "ndvi_late_vs_peak", np.nanmean(V[:, -2:], 1) / np.where(peak > 0, peak, np.nan))
+            dv = np.diff(V, axis=1)
+            add("season", "ndvi_drops", np.where(ok, (dv < -0.15).sum(1), np.nan))   # cuts / harvest / dry-down
+            add("season", "ndvi_months_green", np.where(ok, (V > 0.5).sum(1), np.nan))
+        log(f"[netfeat] season: {len(et)} ET months, {len(nd)} NDVI months, "
+            f"{int(S[et + nd].notna().any(axis=1).sum()):,} of {N:,} field-years have a value")
+    else:
+        log("[netfeat] season: no <graph>/features/season_fields_*.parquet (run scripts/field_season.py), group skipped")
 
     # ---- missing values: median + flag
     T = pd.DataFrame(X)
