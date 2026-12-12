@@ -16,6 +16,8 @@ steps
              budgets (--budgets) and pick strategies (label.py)
   rank       active learning for fallow + irrigation: a ranker learned by simulation on the training regions orders
              every test field by how much its label would help the others; top k labelled, gain measured (rank.py)
+  diagnose   does the graph carry the labels, and where / why does AlphaEarth fail? fallow + irrigation, test and
+             training (out of fold), no model (diagnose.py)
   netcheck   is the network correct? water links (place of use, water right, diversion point, delivery) per label,
              no model (netcheck.py)
 
@@ -29,7 +31,7 @@ import time
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m kgagent", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test", "map", "netcheck", "netfeat", "network", "label", "rank"])
+    ap.add_argument("steps", nargs="+", choices=["oof", "baselines", "agent", "test", "map", "netcheck", "netfeat", "network", "label", "rank", "diagnose"])
     ap.add_argument("--pred", help="kgclassify output folder (oof step)")
     ap.add_argument("--work", required=True, help="output folder")
     ap.add_argument("--folds", type=int, default=5)
@@ -94,6 +96,9 @@ def main(argv=None):
         elif s == "rank":
             from .rank import run_rank
             run_rank(a.work, a.budgets or [0.01, 0.02, 0.05], a.iters, a.groups, a.device)
+        elif s == "diagnose":
+            from .diagnose import run_diagnose
+            run_diagnose(a.work)
         elif s == "netcheck":
             from .netcheck import run_netcheck
             run_netcheck(a.work)
