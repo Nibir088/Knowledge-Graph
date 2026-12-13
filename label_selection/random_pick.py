@@ -1,4 +1,4 @@
-"""python label_selection/random_pick.py --graph GRAPH --features features_aef.parquet --out FOLDER
+"""python label_selection/random_pick.py --graph GRAPH --out FOLDER
        [--year 2023] [--budgets 1 2 2.5 5 10 15 20 25] [--repeats 10]
 
 Random pick, under different budgets
@@ -7,6 +7,7 @@ Random pick, under different budgets
   train the classifier on them, score on every other field of that HUC8.
   See common.py for the region, inputs, classifier and score.
 Outputs in --out
+  aef_<year>.parquet  AlphaEarth means of that year (made on the first run, reused after)
   random.csv  one row per HUC8, budget and repeat
   random.md   per HUC8 and budget: fields, classes, k, macro-F1 mean and std, accuracy, classes in the pick
 """
@@ -24,7 +25,6 @@ from common import load_fields, region_inputs, score, train_predict
 def main(argv=None):
     a = argparse.ArgumentParser()
     a.add_argument("--graph", required=True, type=Path)
-    a.add_argument("--features", required=True, type=Path, help="features_aef.parquet (id, A00..A63)")
     a.add_argument("--out", required=True, type=Path)
     a.add_argument("--year", type=int, default=2023)
     a.add_argument("--budgets", type=float, nargs="+", default=[1, 2, 2.5, 5, 10, 15, 20, 25],
@@ -33,7 +33,7 @@ def main(argv=None):
     a = a.parse_args(argv)
     a.out.mkdir(parents=True, exist_ok=True)
 
-    f = load_fields(a.graph, a.features, a.year)
+    f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
     print(f"{len(f)} labelled farm fields in {a.year}, {f.huc8.nunique()} HUC8")
     rows = []
     for h8, r in f.groupby("huc8"):

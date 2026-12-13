@@ -4,6 +4,9 @@ Region
   one HUC8 and one year. HUC8 of a field: Field <-contains- Catchment <-contains- HUC12, first 8 digits.
 Fields
   Landuse Agricultural, IRR_Method not empty, with AlphaEarth features.
+AlphaEarth features
+  mean of A00..A63 over each field's pixels, read from <graph>/features/aef/year=<year>/*.parquet,
+  saved once to <out>/aef_<year>.parquet and reused on later runs.
 Inputs of the classifier (known without labels)
   AlphaEarth A00..A63 (standardised with the region's own mean / std),
   same-year CropGroup and LU_Group (one-hot).
@@ -35,7 +38,29 @@ def edges(graph: Path, rel: str, src_type: str, dst_type: str) -> pd.DataFrame:
                          filters=[("src_type", "==", src_type), ("dst_type", "==", dst_type)]).to_pandas()
 
 
-def load_fields(graph: Path, features: Path, year: int) -> pd.DataFrame:
+def aef_means(graph: Path, year: int, cache: Path) -> pd.DataFrame:
+    """id, A00..A63: mean over each field's pixels for one year (computed once, then read from `cache`)."""
+    if cache.exists():
+        return pd.read_parquet(cache)
+    parts = sorted((graph / "features" / "aef" / f"year={year}").glob("*.parquet"))
+    if not parts:
+        raise SystemExit(f"no AlphaEarth pixels under {graph}/features/aef/year={year}")
+    sums = []
+    for i, part in enumerate(parts):
+        t = pq.read_table(part, columns=["field", *AE]).to_pandas()
+        g = t.groupby("field")
+        sums.append(g[AE].sum().assign(n=g.size()))
+        if (i + 1) % 100 == 0:
+            print(f"[aef] {i + 1} / {len(parts)} files")
+    s = pd.concat(sums).groupby(level=0).sum()         # a field can span several files
+    out = s[AE].div(s["n"], axis=0).astype("float32").rename_axis("id").reset_index()
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    out.to_parquet(cache, index=False)
+    print(f"[aef] {len(out)} fields -> {cache}")
+    return out
+
+
+def load_fields(graph: Path, year: int, cache: Path) -> pd.DataFrame:
     """One row per labelled farm field of `year`: id, huc8, label, CropGroup, LU_Group, A00..A63."""
     f = pq.read_table(graph / "nodes" / "field.parquet",
                       columns=["id", "year", "Landuse", "IRR_Method", "CropGroup", "LU_Group"]).to_pandas()
@@ -45,7 +70,7 @@ def load_fields(graph: Path, features: Path, year: int) -> pd.DataFrame:
     hc = edges(graph, "contains", "huc12", "catchment").drop_duplicates("dst").set_index("dst")["src"]
     h12 = f.id.map(cf).map(hc)
     f = f.assign(huc8=h12.str[6:14]).dropna(subset=["huc8"])
-    ae = pd.read_parquet(features, columns=["id", *AE])
+    ae = aef_means(graph, year, cache)
     f = f.merge(ae, on="id", how="inner")
     return f.rename(columns={"IRR_Method": "label"}).reset_index(drop=True)
 
