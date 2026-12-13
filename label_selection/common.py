@@ -84,11 +84,11 @@ def region_inputs(r: pd.DataFrame) -> np.ndarray:
     return np.hstack([x, oh])
 
 
-def train_predict(X: np.ndarray, y: np.ndarray, pick: np.ndarray, seed: int) -> np.ndarray:
-    """Train on rows `pick` (labels y[pick]); return a predicted class for every row."""
+def train_proba(X: np.ndarray, y: np.ndarray, pick: np.ndarray, seed: int):
+    """Train on rows `pick` (labels y[pick]); return (classes seen in the pick, probabilities for every row)."""
     classes = np.unique(y[pick])
     if len(classes) == 1:
-        return np.full(len(y), classes[0], dtype=object)
+        return classes, np.ones((len(y), 1), dtype=np.float32)
     torch.manual_seed(seed)
     xt = torch.tensor(X[pick])
     yt = torch.tensor(np.searchsorted(classes, y[pick]))
@@ -99,7 +99,13 @@ def train_predict(X: np.ndarray, y: np.ndarray, pick: np.ndarray, seed: int) -> 
         torch.nn.functional.cross_entropy(m(xt), yt).backward()
         opt.step()
     with torch.no_grad():
-        return classes[m(torch.tensor(X)).argmax(1).numpy()]
+        return classes, torch.softmax(m(torch.tensor(X)), 1).numpy()
+
+
+def train_predict(X: np.ndarray, y: np.ndarray, pick: np.ndarray, seed: int) -> np.ndarray:
+    """Train on rows `pick` (labels y[pick]); return a predicted class for every row."""
+    classes, P = train_proba(X, y, pick, seed)
+    return classes[P.argmax(1)]
 
 
 def class_f1(y: np.ndarray, p: np.ndarray) -> dict:
