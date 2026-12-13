@@ -17,8 +17,9 @@ Classifier
   weight decay 1e-3. Fixed settings: with k labels there is nothing left to tune on.
   If the picked fields hold one class only, every field gets that class.
 Score
-  on the fields not picked: macro-F1 over the classes present among them, accuracy,
-  and how many of the region's classes the pick contained.
+  on the fields not picked: macro-F1 over the classes present among them, F1 of each class,
+  minority F1 (mean F1 over the minority classes: under --minor-share percent of the HUC8's fields),
+  accuracy, and how many of the region's classes the pick contained.
 """
 from __future__ import annotations
 
@@ -101,20 +102,25 @@ def train_predict(X: np.ndarray, y: np.ndarray, pick: np.ndarray, seed: int) -> 
         return classes[m(torch.tensor(X)).argmax(1).numpy()]
 
 
-def macro_f1(y: np.ndarray, p: np.ndarray) -> float:
-    """Mean F1 over the classes present in y (a class never predicted gets F1 0)."""
-    f1 = []
+def class_f1(y: np.ndarray, p: np.ndarray) -> dict:
+    """F1 of each class present in y (a class never predicted correctly gets F1 0)."""
+    out = {}
     for c in np.unique(y):
         tp = np.sum((y == c) & (p == c))
         prec = tp / max(np.sum(p == c), 1)
         rec = tp / np.sum(y == c)
-        f1.append(0.0 if tp == 0 else 2 * prec * rec / (prec + rec))
-    return float(np.mean(f1))
+        out[c] = 0.0 if tp == 0 else float(2 * prec * rec / (prec + rec))
+    return out
 
 
-def score(y: np.ndarray, p: np.ndarray, pick: np.ndarray) -> dict:
+def score(y: np.ndarray, p: np.ndarray, pick: np.ndarray, minor: set) -> dict:
+    """Scores on the fields not picked. minor = the region's minority classes."""
     rest = np.ones(len(y), bool)
     rest[pick] = False
-    return {"macro_f1": macro_f1(y[rest], p[rest]),
+    f1 = class_f1(y[rest], p[rest])
+    mf = [v for c, v in f1.items() if c in minor]
+    return {"macro_f1": float(np.mean(list(f1.values()))),
+            "minor_f1": float(np.mean(mf)) if mf else np.nan,
             "accuracy": float(np.mean(y[rest] == p[rest])),
-            "classes_picked": len(np.unique(y[pick]))}
+            "classes_picked": len(np.unique(y[pick])),
+            **{f"f1_{c}": v for c, v in f1.items()}}
