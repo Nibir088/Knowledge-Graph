@@ -6,7 +6,7 @@ The smaller HUC8s are not used for now.
 
 | file | what it does |
 |---|---|
-| `common.py` | AlphaEarth means from the graph's pixel files (cached in --out), load the fields of a year (HUC8, label, crop, land-use group, AlphaEarth), the classifier, the score |
+| `common.py` | AlphaEarth means from the graph's pixel files (cached in --out), load the fields of a year (HUC8, label, crop, AlphaEarth; land-use group not used), the classifier, the score |
 | `random_pick.py` | baseline: in each test zone (HUC8 with 5000+ fields), pick a budget of fields at random (1, 2, 2.5, 5, 10, 15, 20, 25 % of the HUC8), train, score the rest; mean ± std over 10 seeds |
 
 Run from the repo root:

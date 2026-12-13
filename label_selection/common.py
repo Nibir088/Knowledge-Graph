@@ -9,7 +9,7 @@ AlphaEarth features
   saved once to <out>/aef_<year>.parquet and reused on later runs.
 Inputs of the classifier (known without labels)
   AlphaEarth A00..A63 (standardised with the region's own mean / std),
-  same-year CropGroup and LU_Group (one-hot).
+  same-year CropGroup (one-hot). LU_Group is not used: it gives away Dry Crop and Sub-irrigated.
 Label
   IRR_Method (Flood, Sprinkler, Drip, Dry Crop, Sub-irrigated, Pivot, Wheel).
 Classifier
@@ -61,9 +61,9 @@ def aef_means(graph: Path, year: int, cache: Path) -> pd.DataFrame:
 
 
 def load_fields(graph: Path, year: int, cache: Path) -> pd.DataFrame:
-    """One row per labelled farm field of `year`: id, huc8, label, CropGroup, LU_Group, A00..A63."""
+    """One row per labelled farm field of `year`: id, huc8, label, CropGroup, A00..A63."""
     f = pq.read_table(graph / "nodes" / "field.parquet",
-                      columns=["id", "year", "Landuse", "IRR_Method", "CropGroup", "LU_Group"]).to_pandas()
+                      columns=["id", "year", "Landuse", "IRR_Method", "CropGroup"]).to_pandas()
     f = f[(f.year == year) & (f.Landuse == "Agricultural")]
     f = f[f.IRR_Method.notna() & (f.IRR_Method.astype(str).str.strip() != "")]
     cf = edges(graph, "contains", "catchment", "field").drop_duplicates("dst").set_index("dst")["src"]
@@ -76,10 +76,10 @@ def load_fields(graph: Path, year: int, cache: Path) -> pd.DataFrame:
 
 
 def region_inputs(r: pd.DataFrame) -> np.ndarray:
-    """Input matrix of one region: standardised AlphaEarth + one-hot CropGroup + one-hot LU_Group."""
+    """Input matrix of one region: standardised AlphaEarth + one-hot CropGroup."""
     x = r[AE].to_numpy(np.float32)
     x = (x - x.mean(0)) / (x.std(0) + 1e-6)
-    oh = pd.get_dummies(r[["CropGroup", "LU_Group"]].fillna("none")).to_numpy(np.float32)
+    oh = pd.get_dummies(r["CropGroup"].fillna("none")).to_numpy(np.float32)
     return np.hstack([x, oh])
 
 
