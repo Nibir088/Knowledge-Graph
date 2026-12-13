@@ -23,16 +23,22 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
-
-from kgagent.context import edges, node
 
 AE = [f"A{i:02d}" for i in range(64)]
 
 
+def edges(graph: Path, rel: str, src_type: str, dst_type: str) -> pd.DataFrame:
+    """src, dst of one edge file, only rows with the given node types."""
+    return pq.read_table(graph / "edges" / f"{rel}.parquet", columns=["src", "dst"],
+                         filters=[("src_type", "==", src_type), ("dst_type", "==", dst_type)]).to_pandas()
+
+
 def load_fields(graph: Path, features: Path, year: int) -> pd.DataFrame:
     """One row per labelled farm field of `year`: id, huc8, label, CropGroup, LU_Group, A00..A63."""
-    f = node(graph, "field", ["id", "year", "Landuse", "IRR_Method", "CropGroup", "LU_Group"])
+    f = pq.read_table(graph / "nodes" / "field.parquet",
+                      columns=["id", "year", "Landuse", "IRR_Method", "CropGroup", "LU_Group"]).to_pandas()
     f = f[(f.year == year) & (f.Landuse == "Agricultural")]
     f = f[f.IRR_Method.notna() & (f.IRR_Method.astype(str).str.strip() != "")]
     cf = edges(graph, "contains", "catchment", "field").drop_duplicates("dst").set_index("dst")["src"]
