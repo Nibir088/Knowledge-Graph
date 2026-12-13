@@ -1,7 +1,11 @@
 """The experiment every pick method shares: test zones, budgets, seeds, training, scores, report.
 
-A method only supplies pick(X, k, seed) -> k row numbers of the HUC8's fields to label
-(X = the HUC8's input matrix from common.region_inputs; the method never sees the labels).
+A method only supplies pick(ctx, k, seed) -> k row numbers of the HUC8's fields to label.
+ctx holds what a method may use (never the labels):
+  ctx["X"]       the HUC8's input matrix (common.region_inputs: AlphaEarth + crop)
+  ctx["fields"]  the HUC8's fields table without the label column (id, huc8, CropGroup, A00..A63)
+  ctx["extra"]   the HUC8's rows of what the method's optional prepare(graph, fields) returned
+                 (prepare runs once on all fields of the year; e.g. graph facts per field)
 
 Command line (same for every method)
   --graph GRAPH --out FOLDER [--year 2023] [--min-fields 5000] [--minor-share 10]
@@ -31,7 +35,7 @@ import pandas as pd
 from common import load_fields, region_inputs, score, train_predict
 
 
-def run(name: str, title: str, how: str, pick, argv=None):
+def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
     """name: output file name; title: report title; how: one line on how fields are picked."""
     a = argparse.ArgumentParser()
     a.add_argument("--graph", required=True, type=Path)
@@ -51,10 +55,13 @@ def run(name: str, title: str, how: str, pick, argv=None):
     test, other = size[size >= a.min_fields], size[size < a.min_fields]
     print(f"{len(f)} labelled farm fields in {a.year}, {len(size)} HUC8; "
           f"{len(test)} test zones with >= {a.min_fields} fields")
+    extra = prepare(a.graph, f.drop(columns="label")) if prepare else None
     rows, shares = [], {}
     for h8 in sorted(test.index):
         r = f[f.huc8 == h8]
         X, y = region_inputs(r), r.label.to_numpy(object)
+        ctx = {"X": X, "fields": r.drop(columns="label").reset_index(drop=True),
+               "extra": None if extra is None else extra[r.index.to_numpy()]}
         share = r.label.value_counts(normalize=True) * 100
         minor = set(share[share < a.minor_share].index)
         shares[h8] = share
@@ -62,7 +69,7 @@ def run(name: str, title: str, how: str, pick, argv=None):
             k = max(1, round(b / 100 * len(r)))
             t0 = time.time()
             for s in range(a.seeds):
-                sel = np.asarray(pick(X, k, s))
+                sel = np.asarray(pick(ctx, k, s))
                 assert len(sel) == k and len(np.unique(sel)) == k, "pick must return k different rows"
                 p = train_predict(X, y, sel, s)
                 rows.append({"huc8": h8, "fields": len(r), "classes": len(np.unique(y)),

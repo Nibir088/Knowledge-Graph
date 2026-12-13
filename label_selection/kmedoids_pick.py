@@ -51,8 +51,8 @@ def kmeans(X, k, seed, rounds=50):
     return C
 
 
-def pick(X, k, seed):
-    Xt = torch.tensor(X, device=DEV)
+def pick(ctx, k, seed):
+    Xt = torch.tensor(ctx["X"], device=DEV)
     C = kmeans(Xt, k, seed)
     taken, out = torch.zeros(len(Xt), dtype=torch.bool, device=DEV), []
     for s in range(0, k, CHUNK):

@@ -7,8 +7,8 @@ import numpy as np
 from experiment import run
 
 
-def pick(X, k, seed):
-    return np.random.default_rng(seed).choice(len(X), k, replace=False)
+def pick(ctx, k, seed):
+    return np.random.default_rng(seed).choice(len(ctx["X"]), k, replace=False)
 
 
 if __name__ == "__main__":

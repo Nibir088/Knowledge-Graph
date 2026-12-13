@@ -10,13 +10,18 @@ Every method only changes how the k fields are picked; the classifier, inputs, b
 | file | what it does |
 |---|---|
 | `common.py` | AlphaEarth means from the graph's pixel files (cached in --out), load the fields of a year (HUC8, label, crop, AlphaEarth; land-use group not used), the classifier, the scores |
-| `experiment.py` | shared loop: test zones x budgets x seeds, train on the pick, score the rest, write `<method>.md` / `.csv` |
+| `experiment.py` | shared loop: test zones x budgets x seeds, train on the pick, score the rest, write `<method>.md` / `.csv`; a method supplies `pick(ctx, k, seed)` (and optionally `prepare`) |
 | `random_pick.py` | step 1: random pick |
 | `kmedoids_pick.py` | step 2: k-means on AlphaEarth + crop, then the field nearest each centre (no labels, no graph) |
+| `stratified_pick.py` | crop-stratified random: each crop gets its share of the picks, random inside the crop (no labels, no graph) |
+| `kg.py` | field-to-field links from the knowledge graph: touching, same place of use, water right, source, delivery area |
+| `degree_pick.py` | KG degree: the fields linked to the most other fields of the HUC8 (no labels, no AlphaEarth) |
 
 Run from the repo root:
 
 ```
 python label_selection/random_pick.py   --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/kmedoids_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/stratified_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/degree_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 ```
