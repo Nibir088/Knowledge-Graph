@@ -16,6 +16,8 @@ Numbers, on the fields not picked
   F acc      accuracy of model F on the same reached fields
   macro-F1 F           model F alone, all fields not picked
   macro-F1 F + vote    the vote where it reaches, F elsewhere
+  Summary (mean over test HUC8s): accuracy, macro-F1 and minority F1 (classes under --minor-share % of the
+  HUC8) for F and F + vote, and the F1 of each class for F and F + vote (mean over the HUC8s that have it).
 Outputs in --out: vote_test.md, vote_test.csv (one row per pick, HUC8, budget, seed, link)
 """
 from __future__ import annotations
@@ -89,6 +91,7 @@ def main(argv=None):
     a.add_argument("--min-fields", type=int, default=5000)
     a.add_argument("--budgets", type=float, nargs="+", default=[1, 2, 2.5, 5, 10, 15, 20, 25])
     a.add_argument("--seeds", type=int, default=10)
+    a.add_argument("--minor-share", type=float, default=10)
     a = a.parse_args(argv)
     a.out.mkdir(parents=True, exist_ok=True)
 
@@ -107,6 +110,8 @@ def main(argv=None):
         X, y = region_inputs(r), r.label.to_numpy(object)
         classes = np.unique(y)
         yi = np.searchsorted(classes, y)
+        share = r.label.value_counts(normalize=True) * 100
+        minor = {int(np.searchsorted(classes, c)) for c in share[share < a.minor_share].index}
         ctx = {"X": X, "fields": r.drop(columns="label").reset_index(drop=True), "extra": None}
         for pname, pick in picks.items():
             for b in a.budgets:
@@ -138,8 +143,16 @@ def main(argv=None):
                                "f_acc": np.mean(pfi[m] == yi[m]) if m.any() else np.nan}
                         if name == "best link":
                             comb = np.where(reach, pv, pfi)
-                            row["f1_F"] = macro_f1(yi[rest], pfi[rest])
-                            row["f1_F_vote"] = macro_f1(yi[rest], comb[rest])
+                            fF, fV = class_f1(yi[rest], pfi[rest]), class_f1(yi[rest], comb[rest])
+                            row["f1_F"], row["f1_F_vote"] = np.mean(list(fF.values())), np.mean(list(fV.values()))
+                            mF = [v for c, v in fF.items() if c in minor]
+                            mV = [v for c, v in fV.items() if c in minor]
+                            row["minor_F"] = np.mean(mF) if mF else np.nan
+                            row["minor_F_vote"] = np.mean(mV) if mV else np.nan
+                            row["acc_F"] = np.mean(pfi[rest] == yi[rest])
+                            row["acc_F_vote"] = np.mean(comb[rest] == yi[rest])
+                            for c in fF:
+                                row[f"F|{classes[c]}"], row[f"V|{classes[c]}"] = fF[c], fV[c]
                         rows.append(row)
                 print(f"huc8 {h8} {pname}: budget {b:g}% (k {k}) done in {time.time() - t0:.0f} s")
     d = pd.DataFrame(rows)
@@ -160,6 +173,19 @@ def main(argv=None):
     for (p, h, b), g in bl.groupby(["pick", "huc8", "budget"]):
         lines.append(f"| {p} | {h} | {b:g}% | {ms(g.reach)} | {ms(g.vote_acc)} | {ms(g.f_acc)} "
                      f"| {ms(g.f1_F)} | {ms(g.f1_F_vote)} |")
+    lines += ["", "## Summary, mean over the test HUC8s (best link)", "",
+              "| pick | budget | accuracy F | accuracy F + vote | macro-F1 F | macro-F1 F + vote "
+              "| minority F1 F | minority F1 F + vote |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    hm = bl.groupby(["pick", "budget", "huc8"]).mean(numeric_only=True).groupby(["pick", "budget"]).mean()
+    for (p, b), x in hm.iterrows():
+        lines.append(f"| {p} | {b:g}% | {x.acc_F:.3f} | {x.acc_F_vote:.3f} | {x.f1_F:.3f} | {x.f1_F_vote:.3f} "
+                     f"| {x.minor_F:.3f} | {x.minor_F_vote:.3f} |")
+    cls = sorted(c[2:] for c in bl.columns if c.startswith("F|"))
+    lines += ["", "## F1 of each class: F -> F + vote, mean over the test HUC8s that have the class (best link)", "",
+              "| pick | budget | " + " | ".join(cls) + " |", "|---|---:|" + "---:|" * len(cls)]
+    for (p, b), x in hm.iterrows():
+        lines.append(f"| {p} | {b:g}% | " + " | ".join(
+            f"{x[f'F|{c}']:.3f} -> {x[f'V|{c}']:.3f}" if pd.notna(x[f"F|{c}"]) else "" for c in cls) + " |")
     lines += ["", "## Each link alone, mean over the test HUC8s", "",
               "| pick | budget | link | reach | vote acc | F acc (same fields) |", "|---|---:|---|---:|---:|---:|"]
     per = d.groupby(["pick", "budget", "link"], sort=False)[["reach", "vote_acc", "f_acc"]].mean().reset_index()
