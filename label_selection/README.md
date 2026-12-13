@@ -17,7 +17,8 @@ Every method only changes how the k fields are picked; the classifier, inputs, b
 | `kg.py` | field-to-field links from the knowledge graph: touching, same place of use, water right, source, delivery area |
 | `degree_pick.py` | KG degree: the fields linked to the most other fields of the HUC8 (no labels, no AlphaEarth) |
 | `vote_test.py` | test: on the same picks, does a simple network vote (labels of linked picked fields) beat model F? reach, vote accuracy, F accuracy, macro-F1 with and without the vote |
-| `agent.py` | network agent: for each field not picked, chooses whom to trust (F or one link's vote); reward weighted for rare classes; trained on the non-test HUC8s, tested on the test zones against F, F + vote and the best possible choice |
+| `kgcover_pick.py` | our pick: greedy on U = 0.5 x feature coverage + 0.5 x network coverage (touching + same place of use); LP bound (via its dual) and free bound on the best possible U in `kgcover_bound.md` |
+| `agent.py` | network agent: for each field not picked, chooses whom to trust (F or one link's vote); reward weighted for rare classes; trained on the non-test HUC8s, tested on the test zones against F, F + vote and the best possible choice; picks random, kmedoids, kgcover |
 
 Run from the repo root:
 
@@ -27,5 +28,6 @@ python label_selection/kmedoids_pick.py --graph graph_UT_state --out graph_UT_st
 python label_selection/stratified_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/degree_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/vote_test.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/kgcover_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/agent.py --graph graph_UT_state --out graph_UT_state/label_selection
 ```

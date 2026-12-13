@@ -40,6 +40,8 @@ def get_pick(name):
         from random_pick import pick
     elif name == "kmedoids":
         from kmedoids_pick import pick
+    elif name == "kgcover":
+        from kgcover_pick import pick
     else:
         raise SystemExit(f"unknown pick {name}")
     return pick
@@ -112,7 +114,8 @@ def main(argv=None):
         yi = np.searchsorted(classes, y)
         share = r.label.value_counts(normalize=True) * 100
         minor = {int(np.searchsorted(classes, c)) for c in share[share < a.minor_share].index}
-        ctx = {"X": X, "fields": r.drop(columns="label").reset_index(drop=True), "extra": None}
+        ctx = {"X": X, "fields": r.drop(columns="label").reset_index(drop=True), "extra": None,
+               "graph": a.graph}
         for pname, pick in picks.items():
             for b in a.budgets:
                 k = max(1, round(b / 100 * len(r)))

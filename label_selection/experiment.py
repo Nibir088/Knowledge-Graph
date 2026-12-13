@@ -4,6 +4,7 @@ A method only supplies pick(ctx, k, seed) -> k row numbers of the HUC8's fields 
 ctx holds what a method may use (never the labels):
   ctx["X"]       the HUC8's input matrix (common.region_inputs: AlphaEarth + crop)
   ctx["fields"]  the HUC8's fields table without the label column (id, huc8, CropGroup, A00..A63)
+  ctx["graph"]   the graph folder
   ctx["extra"]   the HUC8's rows of what the method's optional prepare(graph, fields) returned
                  (prepare runs once on all fields of the year; e.g. graph facts per field)
 
@@ -61,7 +62,7 @@ def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
         r = f[f.huc8 == h8]
         X, y = region_inputs(r), r.label.to_numpy(object)
         ctx = {"X": X, "fields": r.drop(columns="label").reset_index(drop=True),
-               "extra": None if extra is None else extra[r.index.to_numpy()]}
+               "extra": None if extra is None else extra[r.index.to_numpy()], "graph": a.graph}
         share = r.label.value_counts(normalize=True) * 100
         minor = set(share[share < a.minor_share].index)
         shares[h8] = share
@@ -107,3 +108,4 @@ def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
               f"{int(other.sum())} fields): " + ", ".join(f"{h} ({n})" for h, n in other.sort_index().items())]
     (a.out / f"{name}.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
+    return a

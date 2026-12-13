@@ -1,4 +1,4 @@
-"""python label_selection/agent.py --graph GRAPH --out FOLDER [--picks random kmedoids]
+"""python label_selection/agent.py --graph GRAPH --out FOLDER [--picks random kmedoids kgcover]
        [--year 2023] [--min-fields 5000] [--train-min-fields 300] [--budgets 1 2 2.5 5 10 15 20 25]
        [--seeds 10] [--train-seeds 3] [--minor-share 10]
 
@@ -22,7 +22,7 @@ Policy
   small network: features -> 64 -> 64 -> 6 (ReLU), unavailable actions masked; Adam lr 1e-3, 30 epochs.
 Training data
   the HUC8s that are NOT test zones, with at least --train-min-fields fields (their labels are allowed for training).
-  In each: the same picks (random, kmedoids), the same budgets, seeds 100 .. 100 + train-seeds - 1.
+  In each: the same picks (random, kmedoids, kgcover), the same budgets, seeds 100 .. 100 + train-seeds - 1.
   The test zones' labels are never used for training; at test time only their picked fields' labels are used,
   exactly as for F.
 Test
@@ -143,12 +143,13 @@ def train_policy(X, A, R, epochs=30, seed=0):
     return pol
 
 
-def regions(f, h8s, ti, tj, gr):
+def regions(f, h8s, ti, tj, gr, graph):
     for h8 in h8s:
         r = f[f.huc8 == h8]
         links = region_links(r.index.to_numpy(), len(f), ti, tj, gr)
         classes = np.unique(r.label)
-        ctx = {"X": region_inputs(r), "fields": r.drop(columns="label").reset_index(drop=True), "extra": None}
+        ctx = {"X": region_inputs(r), "fields": r.drop(columns="label").reset_index(drop=True), "extra": None,
+               "graph": graph}
         yield h8, r, links, link_sizes(links, len(r)), classes, np.searchsorted(classes, r.label.to_numpy()), ctx
 
 
@@ -156,7 +157,7 @@ def main(argv=None):
     a = argparse.ArgumentParser()
     a.add_argument("--graph", required=True, type=Path)
     a.add_argument("--out", required=True, type=Path)
-    a.add_argument("--picks", nargs="+", default=["random", "kmedoids"])
+    a.add_argument("--picks", nargs="+", default=["random", "kmedoids", "kgcover"])
     a.add_argument("--year", type=int, default=2023)
     a.add_argument("--min-fields", type=int, default=5000)
     a.add_argument("--train-min-fields", type=int, default=300)
@@ -179,7 +180,7 @@ def main(argv=None):
     # ---- training data from the non-test HUC8s
     Xs, As, Rs = [], [], []
     t0 = time.time()
-    for h8, r, links, sizes, classes, yi, ctx in regions(f, train, ti, tj, gr):
+    for h8, r, links, sizes, classes, yi, ctx in regions(f, train, ti, tj, gr, a.graph):
         for pick in picks.values():
             for b in a.budgets:
                 k = max(1, round(b / 100 * len(r)))
@@ -196,7 +197,7 @@ def main(argv=None):
 
     # ---- test zones
     rows = []
-    for h8, r, links, sizes, classes, yi, ctx in regions(f, test, ti, tj, gr):
+    for h8, r, links, sizes, classes, yi, ctx in regions(f, test, ti, tj, gr, a.graph):
         share = np.bincount(yi, minlength=len(classes)) / len(yi) * 100
         minor = set(np.flatnonzero(share < a.minor_share))
         for pname, pick in picks.items():
