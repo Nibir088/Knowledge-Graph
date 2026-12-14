@@ -42,6 +42,8 @@ def get_pick(name):
         from kmedoids_pick import pick
     elif name == "kgcover":
         from kgcover_pick import pick
+    elif name == "clustercover":
+        from clustercover_pick import pick
     else:
         raise SystemExit(f"unknown pick {name}")
     return pick

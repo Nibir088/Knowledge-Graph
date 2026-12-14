@@ -1,5 +1,5 @@
 """python label_selection/agent.py --graph GRAPH --out FOLDER [--picks random kmedoids kgcover]
-       [--year 2023] [--min-fields 5000] [--train-min-fields 300] [--budgets 1 2 2.5 5 10 15 20 25]
+       [--load] [--name agent] [--year 2023] [--min-fields 5000] [--train-min-fields 300] [--budgets 1 2 2.5 5 10 15 20 25]
        [--seeds 10] [--train-seeds 3] [--minor-share 10]
 
 Network agent: for each field not picked, choose whom to trust (one decision per field = contextual bandit).
@@ -30,6 +30,8 @@ Test
   (best link, as in vote_test.py), and with the best possible choice (an action that is right whenever any is:
   the room any chooser has).
 Outputs in --out: agent.md, agent.csv, agent_policy.pt
+--load: no training; use the agent saved in --out/agent_policy.pt (to test new picks with the same agent).
+--name: output names (<name>.md, <name>.csv); default agent.
 """
 from __future__ import annotations
 
@@ -153,31 +155,7 @@ def regions(f, h8s, ti, tj, gr, graph):
         yield h8, r, links, link_sizes(links, len(r)), classes, np.searchsorted(classes, r.label.to_numpy()), ctx
 
 
-def main(argv=None):
-    a = argparse.ArgumentParser()
-    a.add_argument("--graph", required=True, type=Path)
-    a.add_argument("--out", required=True, type=Path)
-    a.add_argument("--picks", nargs="+", default=["random", "kmedoids", "kgcover"])
-    a.add_argument("--year", type=int, default=2023)
-    a.add_argument("--min-fields", type=int, default=5000)
-    a.add_argument("--train-min-fields", type=int, default=300)
-    a.add_argument("--budgets", type=float, nargs="+", default=[1, 2, 2.5, 5, 10, 15, 20, 25])
-    a.add_argument("--seeds", type=int, default=10)
-    a.add_argument("--train-seeds", type=int, default=3)
-    a.add_argument("--minor-share", type=float, default=10)
-    a = a.parse_args(argv)
-    a.out.mkdir(parents=True, exist_ok=True)
-
-    f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
-    size = f.huc8.value_counts()
-    test = sorted(size[size >= a.min_fields].index)
-    train = sorted(size[(size < a.min_fields) & (size >= a.train_min_fields)].index)
-    print(f"{len(test)} test zones; {len(train)} training HUC8s ({int(size[train].sum())} fields)")
-    ti, tj = touching(a.graph, f.id)
-    gr = groups(a.graph, f.id)
-    picks = {p: get_pick(p) for p in a.picks}
-
-    # ---- training data from the non-test HUC8s
+def train_agent(f, train, ti, tj, gr, a, picks):
     Xs, As, Rs = [], [], []
     t0 = time.time()
     for h8, r, links, sizes, classes, yi, ctx in regions(f, train, ti, tj, gr, a.graph):
@@ -192,8 +170,45 @@ def main(argv=None):
         print(f"[train data] huc8 {h8} ({len(r)} fields) done, {time.time() - t0:.0f} s")
     X, A, R = np.concatenate(Xs), np.concatenate(As), np.concatenate(Rs)
     print(f"[agent] {len(X):,} training decisions")
-    pol = train_policy(X, A, R)
-    torch.save(pol.state_dict(), a.out / "agent_policy.pt")
+    return train_policy(X, A, R), len(X)
+
+
+def main(argv=None):
+    a = argparse.ArgumentParser()
+    a.add_argument("--graph", required=True, type=Path)
+    a.add_argument("--out", required=True, type=Path)
+    a.add_argument("--picks", nargs="+", default=["random", "kmedoids", "kgcover"])
+    a.add_argument("--year", type=int, default=2023)
+    a.add_argument("--min-fields", type=int, default=5000)
+    a.add_argument("--train-min-fields", type=int, default=300)
+    a.add_argument("--budgets", type=float, nargs="+", default=[1, 2, 2.5, 5, 10, 15, 20, 25])
+    a.add_argument("--seeds", type=int, default=10)
+    a.add_argument("--train-seeds", type=int, default=3)
+    a.add_argument("--minor-share", type=float, default=10)
+    a.add_argument("--load", action="store_true")
+    a.add_argument("--name", default="agent")
+    a = a.parse_args(argv)
+    a.out.mkdir(parents=True, exist_ok=True)
+
+    f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
+    size = f.huc8.value_counts()
+    test = sorted(size[size >= a.min_fields].index)
+    train = sorted(size[(size < a.min_fields) & (size >= a.train_min_fields)].index)
+    print(f"{len(test)} test zones; {len(train)} training HUC8s ({int(size[train].sum())} fields)")
+    ti, tj = touching(a.graph, f.id)
+    gr = groups(a.graph, f.id)
+    picks = {p: get_pick(p) for p in a.picks}
+
+    # ---- the agent: trained on the non-test HUC8s, or the saved one
+    if a.load:
+        st = torch.load(a.out / "agent_policy.pt")
+        pol = Policy(st["mean"].shape[0], st["mean"].numpy(), st["std"].numpy())
+        pol.load_state_dict(st)
+        trained = "the saved agent in agent_policy.pt, not retrained; picks not in its training run are new to it"
+    else:
+        pol, n = train_agent(f, train, ti, tj, gr, a, picks)
+        torch.save(pol.state_dict(), a.out / "agent_policy.pt")
+        trained = f"{n:,} decisions"
 
     # ---- test zones
     rows = []
@@ -225,12 +240,12 @@ def main(argv=None):
                     rows.append(row)
             print(f"[test] huc8 {h8} {pname} done")
     d = pd.DataFrame(rows)
-    d.to_csv(a.out / "agent.csv", index=False)
+    d.to_csv(a.out / f"{a.name}.csv", index=False)
 
     hm = d.groupby(["pick", "budget", "huc8"]).mean(numeric_only=True).groupby(["pick", "budget"]).mean()
     sd = d.groupby(["pick", "budget", "huc8"]).mean(numeric_only=True)
     lines = [f"# Network agent, irrigation, {a.year}", "",
-             f"Trained on {len(train)} non-test HUC8s ({len(X):,} decisions); tested on the {len(test)} test zones. "
+             f"Trained on {len(train)} non-test HUC8s ({trained}); tested on the {len(test)} test zones. "
              "Same picks, budgets, seeds and model F as before. Mean over the test HUC8s.",
              "Best choice = right whenever F or any reached link vote is right (the room any chooser has).", "",
              "## Macro-F1", "", "| pick | budget | F | F + vote | agent | best choice | agent better than F in |",
@@ -261,7 +276,7 @@ def main(argv=None):
         g = g.droplevel([0, 1])
         lines.append(f"| {p} | {b:g}% | " + " | ".join(
             f"{g.loc[h, 'f1_F']:.3f} -> {g.loc[h, 'f1_agent']:.3f}" for h in test) + " |")
-    (a.out / "agent.md").write_text("\n".join(lines) + "\n")
+    (a.out / f"{a.name}.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines[:40]))
 
 

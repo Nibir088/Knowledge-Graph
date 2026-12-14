@@ -18,6 +18,7 @@ Every method only changes how the k fields are picked; the classifier, inputs, b
 | `degree_pick.py` | KG degree: the fields linked to the most other fields of the HUC8 (no labels, no AlphaEarth) |
 | `vote_test.py` | test: on the same picks, does a simple network vote (labels of linked picked fields) beat model F? reach, vote accuracy, F accuracy, macro-F1 with and without the vote |
 | `kgcover_pick.py` | our pick: greedy on U = 0.5 x feature coverage + 0.5 x network coverage (touching + same place of use); LP bound (via its dual) and free bound on the best possible U in `kgcover_bound.md` |
+| `clustercover_pick.py` | cluster pick: k-means into k/2 clusters, one centre field each; then each cluster bids its best next field (gain in coverage inside the cluster: look-alikes + touching / place of use), and the label goes to the highest bid; every cluster counts the same in the global goal |
 | `agent.py` | network agent: for each field not picked, chooses whom to trust (F or one link's vote); reward weighted for rare classes; trained on the non-test HUC8s, tested on the test zones against F, F + vote and the best possible choice; picks random, kmedoids, kgcover |
 
 Run from the repo root:
@@ -30,4 +31,8 @@ python label_selection/degree_pick.py --graph graph_UT_state --out graph_UT_stat
 python label_selection/vote_test.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/kgcover_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/agent.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/clustercover_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/agent.py --graph graph_UT_state --out graph_UT_state/label_selection --load --name agent_clustercover --picks kmedoids clustercover
 ```
+
+`--load` uses the agent already saved by the agent.py run (no retraining), so the kmedoids rows match agent.md.
