@@ -44,6 +44,10 @@ def get_pick(name):
         from kgcover_pick import pick
     elif name == "clustercover":
         from clustercover_pick import pick
+    elif name in ("vopt", "vopt_rff", "vopt_choose_rff"):
+        import vopt_pick
+        vopt_pick.RFF = 1000 if name.endswith("rff") else 0
+        pick = vopt_pick.pick_choose if "choose" in name else vopt_pick.pick
     else:
         raise SystemExit(f"unknown pick {name}")
     return pick
