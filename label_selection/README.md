@@ -28,6 +28,7 @@ method: one or two fields of such a class would otherwise swing the score. Their
 | `ceiling.py` | ceiling of model F: trained on every field of each test zone and scored on the same fields (training F1, the potential of full training) |
 | `spatial_check.py` | diagnostic: can the labels of nearby fields on the map predict a field? mismatch of the nearest field on the map vs in AlphaEarth, map 1-NN / 10-NN and touching with all labels known, 5-fold F vs F + map-neighbour inputs; at our budgets: nearest pick on the map and F + map-neighbour inputs from the picks |
 | `fg_network.py` | F + G: a network model G learned in each HUC8 from its own picked labels only (predicts a field from its neighbours' F predictions / picked labels over the 5 link types and the nearest fields on the map); final = log P_F + log P_G with a fixed equal weight; compared with F and the saved agent on the largest test zones |
+| `subset_room.py` | step 0 diagnostic (uses labels, non-test HUC8s only): how much F + G changes with the subset picked: many random and kmedoids subsets per HUC8 and budget, best subset vs kmedoids, and which subset properties go with a good score |
 
 Run from the repo root:
 
@@ -49,6 +50,7 @@ python label_selection/nn_check.py --graph graph_UT_state --out graph_UT_state/l
 python label_selection/ceiling.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/spatial_check.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/fg_network.py --graph graph_UT_state --out graph_UT_state/label_selection --top 3
+python label_selection/subset_room.py --graph graph_UT_state --out graph_UT_state/label_selection
 ```
 
 `--load` uses the agent already saved by the agent.py run (no retraining), so the kmedoids rows match agent.md.
