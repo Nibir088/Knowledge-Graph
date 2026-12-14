@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import common
 from common import load_fields, region_inputs, score, train_predict
 
 
@@ -48,7 +49,10 @@ def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
     a.add_argument("--seeds", type=int, default=10)
     a.add_argument("--minor-share", type=float, default=10,
                    help="a class is a minority class if it has under this percent of the HUC8's fields")
+    a.add_argument("--min-class-fields", type=int, default=20,
+                   help="classes with fewer fields in the HUC8 are left out of macro-F1 and minority F1")
     a = a.parse_args(argv)
+    common.MIN_CLASS = a.min_class_fields
     a.out.mkdir(parents=True, exist_ok=True)
 
     f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
@@ -57,7 +61,7 @@ def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
     print(f"{len(f)} labelled farm fields in {a.year}, {len(size)} HUC8; "
           f"{len(test)} test zones with >= {a.min_fields} fields")
     extra = prepare(a.graph, f.drop(columns="label")) if prepare else None
-    rows, shares = [], {}
+    rows, shares, counts = [], {}, {}
     for h8 in sorted(test.index):
         r = f[f.huc8 == h8]
         X, y = region_inputs(r), r.label.to_numpy(object)
@@ -65,7 +69,7 @@ def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
                "extra": None if extra is None else extra[r.index.to_numpy()], "graph": a.graph}
         share = r.label.value_counts(normalize=True) * 100
         minor = set(share[share < a.minor_share].index)
-        shares[h8] = share
+        shares[h8], counts[h8] = share, r.label.value_counts()
         for b in a.budgets:
             k = max(1, round(b / 100 * len(r)))
             t0 = time.time()
@@ -88,7 +92,9 @@ def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
              f"Test zones: HUC8s with at least {a.min_fields} labelled farm fields, each labelled on its own.",
              f"Budget = percent of the HUC8's fields. {how} {a.seeds} seeds; "
              "scored on the other fields of the HUC8. Values are mean ± std over the seeds.",
-             f"Minority F1 = mean F1 over the classes with under {a.minor_share:g}% of the HUC8's fields.", "",
+             f"Minority F1 = mean F1 over the classes with under {a.minor_share:g}% of the HUC8's fields.",
+             f"Classes with fewer than {a.min_class_fields} fields in the HUC8 are left out of macro-F1 and minority F1 "
+             "for every method (marked 'not scored'; their F1 is still shown).", "",
              "| HUC8 | fields | classes | budget | k | macro-F1 | minority F1 | accuracy | classes in pick |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for _, x in t.iterrows():
@@ -97,9 +103,12 @@ def run(name: str, title: str, how: str, pick, argv=None, prepare=None):
                      f"| {x.cls:.1f} ± {x.cls_sd:.1f} |")
     for h8, share in shares.items():
         cls = list(share.index)
+        n = counts[h8]
         lines += ["", f"## F1 of each class, HUC8 {h8}", "",
-                  "| budget | " + " | ".join(f"{c} ({share[c]:.1f}%{', minority' if share[c] < a.minor_share else ''})"
-                                           for c in cls) + " |",
+                  "| budget | " + " | ".join(
+                      f"{c} ({share[c]:.1f}%, {n[c]} fields"
+                      f"{', not scored' if n[c] < a.min_class_fields else ', minority' if share[c] < a.minor_share else ''})"
+                      for c in cls) + " |",
                   "|---:|" + "---:|" * len(cls)]
         for b, g in d[d.huc8 == h8].groupby("budget"):
             lines.append(f"| {b:g}% | " + " | ".join(

@@ -43,7 +43,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-from common import class_f1, load_fields, region_inputs, train_proba
+import common
+from common import class_f1, load_fields, macro, region_inputs, train_proba
 from kg import groups, touching
 from vote_test import LINKS, get_pick, region_links, votes
 
@@ -185,9 +186,11 @@ def main(argv=None):
     a.add_argument("--seeds", type=int, default=10)
     a.add_argument("--train-seeds", type=int, default=3)
     a.add_argument("--minor-share", type=float, default=10)
+    a.add_argument("--min-class-fields", type=int, default=20)
     a.add_argument("--load", action="store_true")
     a.add_argument("--name", default="agent")
     a = a.parse_args(argv)
+    common.MIN_CLASS = a.min_class_fields
     a.out.mkdir(parents=True, exist_ok=True)
 
     f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
@@ -214,7 +217,8 @@ def main(argv=None):
     rows = []
     for h8, r, links, sizes, classes, yi, ctx in regions(f, test, ti, tj, gr, a.graph):
         share = np.bincount(yi, minlength=len(classes)) / len(yi) * 100
-        minor = set(np.flatnonzero(share < a.minor_share))
+        keep = set(np.flatnonzero(np.bincount(yi, minlength=len(classes)) >= a.min_class_fields))
+        minor = set(np.flatnonzero(share < a.minor_share)) & keep
         for pname, pick in picks.items():
             for b in a.budgets:
                 k = max(1, round(b / 100 * len(r)))
@@ -228,10 +232,9 @@ def main(argv=None):
                     row = {"pick": pname, "huc8": h8, "budget": b, "k": k, "seed": s}
                     for name, p in [("F", ep["f"]), ("F_vote", ep["fv"]), ("agent", pa), ("best_choice", po)]:
                         fc = class_f1(ep["y"], p)
-                        mf = [v for c, v in fc.items() if c in minor]
                         row[f"acc_{name}"] = np.mean(p == ep["y"])
-                        row[f"f1_{name}"] = np.mean(list(fc.values()))
-                        row[f"minor_{name}"] = np.mean(mf) if mf else np.nan
+                        row[f"f1_{name}"] = macro(fc, keep)
+                        row[f"minor_{name}"] = macro(fc, minor)
                         if name in ("F", "agent"):
                             for c, v in fc.items():
                                 row[f"{name}|{classes[c]}"] = v
@@ -247,7 +250,8 @@ def main(argv=None):
     lines = [f"# Network agent, irrigation, {a.year}", "",
              f"Trained on {len(train)} non-test HUC8s ({trained}); tested on the {len(test)} test zones. "
              "Same picks, budgets, seeds and model F as before. Mean over the test HUC8s.",
-             "Best choice = right whenever F or any reached link vote is right (the room any chooser has).", "",
+             "Best choice = right whenever F or any reached link vote is right (the room any chooser has).",
+             f"Classes with fewer than {a.min_class_fields} fields in the HUC8 are left out of macro-F1 and minority F1.", "",
              "## Macro-F1", "", "| pick | budget | F | F + vote | agent | best choice | agent better than F in |",
              "|---|---:|---:|---:|---:|---:|---:|"]
     for (p, b), x in hm.iterrows():

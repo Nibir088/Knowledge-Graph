@@ -29,7 +29,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from common import class_f1, load_fields, region_inputs, train_predict
+import common
+from common import class_f1, load_fields, macro, region_inputs, train_predict
 from kg import groups, touching
 
 LINKS = ["touching", "place_of_use", "same_right", "same_source", "delivery"]
@@ -86,10 +87,6 @@ def votes(links, lab, y, C):
     return out
 
 
-def macro_f1(y, p):
-    return float(np.mean(list(class_f1(y, p).values())))
-
-
 def main(argv=None):
     a = argparse.ArgumentParser()
     a.add_argument("--graph", required=True, type=Path)
@@ -100,7 +97,10 @@ def main(argv=None):
     a.add_argument("--budgets", type=float, nargs="+", default=[1, 2, 2.5, 5, 10, 15, 20, 25])
     a.add_argument("--seeds", type=int, default=10)
     a.add_argument("--minor-share", type=float, default=10)
+    a.add_argument("--min-class-fields", type=int, default=20,
+                   help="classes with fewer fields in the HUC8 are left out of macro-F1 and minority F1")
     a = a.parse_args(argv)
+    common.MIN_CLASS = a.min_class_fields
     a.out.mkdir(parents=True, exist_ok=True)
 
     f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
@@ -119,7 +119,8 @@ def main(argv=None):
         classes = np.unique(y)
         yi = np.searchsorted(classes, y)
         share = r.label.value_counts(normalize=True) * 100
-        minor = {int(np.searchsorted(classes, c)) for c in share[share < a.minor_share].index}
+        keep = set(np.flatnonzero(np.bincount(yi, minlength=len(classes)) >= a.min_class_fields))
+        minor = {int(np.searchsorted(classes, c)) for c in share[share < a.minor_share].index} & keep
         ctx = {"X": X, "fields": r.drop(columns="label").reset_index(drop=True), "extra": None,
                "graph": a.graph}
         for pname, pick in picks.items():
@@ -153,11 +154,8 @@ def main(argv=None):
                         if name == "best link":
                             comb = np.where(reach, pv, pfi)
                             fF, fV = class_f1(yi[rest], pfi[rest]), class_f1(yi[rest], comb[rest])
-                            row["f1_F"], row["f1_F_vote"] = np.mean(list(fF.values())), np.mean(list(fV.values()))
-                            mF = [v for c, v in fF.items() if c in minor]
-                            mV = [v for c, v in fV.items() if c in minor]
-                            row["minor_F"] = np.mean(mF) if mF else np.nan
-                            row["minor_F_vote"] = np.mean(mV) if mV else np.nan
+                            row["f1_F"], row["f1_F_vote"] = macro(fF, keep), macro(fV, keep)
+                            row["minor_F"], row["minor_F_vote"] = macro(fF, minor), macro(fV, minor)
                             row["acc_F"] = np.mean(pfi[rest] == yi[rest])
                             row["acc_F_vote"] = np.mean(comb[rest] == yi[rest])
                             for c in fF:
@@ -174,7 +172,8 @@ def main(argv=None):
              "Same picks and model F as the pick methods. Vote = most common label among the picked fields linked "
              "to a field (no learning). Best link = vote of the strongest link that reaches the field "
              "(touching, place of use, water right, source, delivery area).",
-             "All numbers on the fields not picked; mean ± std over the seeds.", "",
+             "All numbers on the fields not picked; mean ± std over the seeds.",
+             f"Classes with fewer than {a.min_class_fields} fields in the HUC8 are left out of macro-F1 and minority F1.", "",
              "## Best link, per HUC8", "",
              "| pick | HUC8 | budget | reach | vote acc | F acc (same fields) | macro-F1 F | macro-F1 F + vote |",
              "|---|---|---:|---:|---:|---:|---:|---:|"]

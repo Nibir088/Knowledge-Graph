@@ -108,6 +108,23 @@ def train_predict(X: np.ndarray, y: np.ndarray, pick: np.ndarray, seed: int) -> 
     return classes[P.argmax(1)]
 
 
+MIN_CLASS = 20   # a class with fewer fields in the HUC8 is left out of macro-F1 and minority F1
+
+
+def scored(y_full: np.ndarray) -> set:
+    """Classes of the HUC8 that count in macro-F1 and minority F1: at least MIN_CLASS fields in the HUC8.
+    A tiny class (e.g. 3 Drip fields) would otherwise swing a HUC8's macro-F1 by one field, or drop out of the
+    average when all its fields are picked; it is left out for every method, and its F1 is still reported."""
+    v, n = np.unique(y_full, return_counts=True)
+    return set(v[n >= MIN_CLASS])
+
+
+def macro(f1: dict, keep: set) -> float:
+    """Mean F1 over the classes in keep (that still have fields to score)."""
+    v = [x for c, x in f1.items() if c in keep]
+    return float(np.mean(v)) if v else np.nan
+
+
 def class_f1(y: np.ndarray, p: np.ndarray) -> dict:
     """F1 of each class present in y (a class never predicted correctly gets F1 0)."""
     out = {}
@@ -124,9 +141,9 @@ def score(y: np.ndarray, p: np.ndarray, pick: np.ndarray, minor: set) -> dict:
     rest = np.ones(len(y), bool)
     rest[pick] = False
     f1 = class_f1(y[rest], p[rest])
-    mf = [v for c, v in f1.items() if c in minor]
-    return {"macro_f1": float(np.mean(list(f1.values()))),
-            "minor_f1": float(np.mean(mf)) if mf else np.nan,
+    keep = scored(y)
+    return {"macro_f1": macro(f1, keep),
+            "minor_f1": macro(f1, minor & keep),
             "accuracy": float(np.mean(y[rest] == p[rest])),
             "classes_picked": len(np.unique(y[pick])),
             **{f"f1_{c}": v for c, v in f1.items()}}

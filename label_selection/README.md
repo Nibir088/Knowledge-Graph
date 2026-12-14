@@ -6,6 +6,8 @@ The smaller HUC8s are not used for now.
 
 Every method only changes how the k fields are picked; the classifier, inputs, budgets
 (1, 2, 2.5, 5, 10, 15, 20, 25 % of the HUC8), seeds (10) and scores are the same.
+Macro-F1 and minority F1 leave out classes with fewer than 20 fields in the HUC8 (`--min-class-fields`), for every
+method: one or two fields of such a class would otherwise swing the score. Their F1 is still shown per class.
 
 | file | what it does |
 |---|---|
