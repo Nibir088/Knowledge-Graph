@@ -24,6 +24,7 @@ method: one or two fields of such a class would otherwise swing the score. Their
 | `vopt_pick.py` | uncertainty pick: greedy on G = share of the classifier's average uncertainty (over all fields) removed by the labels, no labels needed (V-optimal design). `--rff 1000`: nonlinear (kernel) version. `--mode choose`: tries f x k cluster centres (f = 0, 0.25, 0.5, 1) before the greedy and keeps the set with the largest G (`vopt_choose*_y.md`) |
 | `agent.py` | network agent: for each field not picked, chooses whom to trust (F or one link's vote); reward weighted for rare classes; trained on the non-test HUC8s, tested on the test zones against F, F + vote and the best possible choice; picks random, kmedoids, kgcover |
 | `combine.py` | spreading labels over several hops (5 link types + nearest fields) and a class agent that scores every class from F, the one-hop votes and the spread labels (so it can answer a class no single candidate gives); trained on the non-test HUC8s; compared with F, the saved agent and spreading alone |
+| `nn_check.py` | diagnostic, not a method (uses every label): how often a field's nearest AlphaEarth neighbour has a different label, 1-NN / 10-NN scores with all labels known, per-class mismatch and confusion; and at our budgets, the share of fields whose nearest pick has another label (term 3 of the bound) |
 
 Run from the repo root:
 
@@ -41,6 +42,7 @@ python label_selection/vopt_pick.py --graph graph_UT_state --out graph_UT_state/
 python label_selection/vopt_pick.py --graph graph_UT_state --out graph_UT_state/label_selection --rff 1000
 python label_selection/vopt_pick.py --graph graph_UT_state --out graph_UT_state/label_selection --rff 1000 --mode choose
 python label_selection/combine.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/nn_check.py --graph graph_UT_state --out graph_UT_state/label_selection
 ```
 
 `--load` uses the agent already saved by the agent.py run (no retraining), so the kmedoids rows match agent.md.
