@@ -30,6 +30,7 @@ method: one or two fields of such a class would otherwise swing the score. Their
 | `fg_network.py` | F + G: a network model G learned in each HUC8 from its own picked labels only (predicts a field from its neighbours' F predictions / picked labels over the 5 link types and the nearest fields on the map); final = log P_F + log P_G with a fixed equal weight; compared with F and the saved agent on the largest test zones |
 | `subset_room.py` | step 0 diagnostic (uses labels, non-test HUC8s only): how much F + G changes with the subset picked: many random and kmedoids subsets per HUC8 and budget, best subset vs kmedoids, and which subset properties go with a good score |
 | `geometry_check.py` | does field size / shape (area, perimeter, compactness, elongation, convexity, vertices) or the spread of AlphaEarth pixels inside the field add to model F? 5-fold ceiling and at budgets 1 / 5 / 25%, plus medians by class |
+| `rare_pick.py` | step 1: label-free pick for F + G and the rare classes (weighted k-means on AlphaEarth + crop, field shape and map position, weights pulling toward distinct groups). `--mode tune` picks one setting per budget on the non-test HUC8s, kept only if it beats kmedoids on average and in most HUC8s (macro and minority), else kmedoids; `--mode test` runs it once on the test zones |
 
 Run from the repo root:
 
@@ -53,6 +54,8 @@ python label_selection/spatial_check.py --graph graph_UT_state --out graph_UT_st
 python label_selection/fg_network.py --graph graph_UT_state --out graph_UT_state/label_selection --top 3
 python label_selection/subset_room.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/geometry_check.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/rare_pick.py --graph graph_UT_state --out graph_UT_state/label_selection --mode tune
+python label_selection/rare_pick.py --graph graph_UT_state --out graph_UT_state/label_selection --mode test
 ```
 
 `--load` uses the agent already saved by the agent.py run (no retraining), so the kmedoids rows match agent.md.
