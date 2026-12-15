@@ -12,7 +12,9 @@ Models (columns; settings as in baselines.py and sage_g.py, nothing tuned)
   F, LGBM (if installed), LP, C&S, GCN, SAGE              published baselines (baselines.py)
   F + G                                                  ours (fg_network.py)
   SAGE + G, SAGE + G(F), RSAGE, RSAGE + G, RSAGE + G(F)  sage_g.py
-Scores: mean over --seeds seeds. Significance: each model vs SAGE and vs F + G, paired by seed: seeds where the
+Scores: mean over --seeds seeds. Two ways: over the pool (one F1 per class over all fields), and per HUC8
+(the same predictions scored in each HUC8 with the rules of the per-HUC8 tests, then mean over HUC8s; this is the
+number to compare with fg_network.md / baselines.md). Significance: each model vs SAGE and vs F + G, paired by seed: seeds where the
 model is better, and the two-sided Wilcoxon signed-rank p over the seeds (with 5 seeds p can't go below 0.06:
 use --seeds 10 for a test).
 Outputs in --out: pooled_<pick>.csv (one row per budget and seed; written after each budget; --resume skips
@@ -87,6 +89,13 @@ def main(argv=None):
     cnt = np.bincount(yi, minlength=len(classes))
     keep = set(np.flatnonzero(cnt >= a.min_class_fields))
     minor = set(np.flatnonzero(cnt / n * 100 < a.minor_share)) & keep
+    hz = r.huc8.to_numpy()
+    per_huc = []                                  # the per-HUC8 rules of the other tests, for each HUC8
+    for h in zones:
+        m = hz == h
+        ch = np.bincount(yi[m], minlength=len(classes))
+        kh = set(np.flatnonzero(ch >= a.min_class_fields))
+        per_huc.append((m, kh, set(np.flatnonzero(ch / m.sum() * 100 < a.minor_share)) & kh))
     print(f"pool: {len(zones)} HUC8s, {n} fields; classes " + ", ".join(
         f"{c} {v / n * 100:.1f}%" for c, v in zip(classes, cnt)) + f"; minority: "
         + ", ".join(classes[i] for i in sorted(minor)), flush=True)
@@ -140,6 +149,8 @@ def main(argv=None):
                        "classes_picked": C}
                 for m, p in preds.items():
                     row[f"f1_{m}"], row[f"minor_{m}"], row[f"acc_{m}"] = scores(yi[rest], seen[p][rest], keep, minor)
+                    hs = np.array([scores(yi[rest & mh], seen[p][rest & mh], kh, mn) for mh, kh, mn in per_huc])
+                    row[f"hf1_{m}"], row[f"hminor_{m}"], row[f"hacc_{m}"] = np.nanmean(hs, 0)
                 rows.append(row)
                 print(f"  {pname} {b:g}% seed {s}: SAGE {row['f1_SAGE']:.3f}, F + G {row['f1_FG']:.3f}, "
                       f"{time.time() - t0:.0f} s", flush=True)
@@ -159,7 +170,12 @@ def report(a):
          f"k = budget % of the whole pool, picked from the whole pool. {d.seed.nunique()} seeds. All models trained "
          "only on the picks, fixed settings. Scored on all fields not picked; mean over seeds. Best in each row in "
          "bold.", ""]
-    for metric, title in [("f1", "Macro-F1"), ("minor", "Minority F1"), ("acc", "Accuracy")]:
+    tables = [("f1", "Macro-F1"), ("minor", "Minority F1"), ("acc", "Accuracy")]
+    if "hf1_F" in d:
+        tables += [("hf1", "Macro-F1 scored per HUC8 (mean over HUC8s; comparable with the per-HUC8 tests)"),
+                   ("hminor", "Minority F1 scored per HUC8 (comparable with the per-HUC8 tests)"),
+                   ("hacc", "Accuracy scored per HUC8 (comparable with the per-HUC8 tests)")]
+    for metric, title in tables:
         L += [f"## {title}", "", "| pick | budget | " + " | ".join(LABEL[m] for m in names) + " |",
               "|---|---:|" + "---:|" * len(names)]
         for p in order:
