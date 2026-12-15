@@ -34,6 +34,7 @@ method: one or two fields of such a class would otherwise swing the score. Their
 | `proxy_check.py` | can a label-free score (F + G on pseudo-labels from k-means groups, pseudo-group cover, AlphaEarth cover) pick the better of many candidate subsets? correlation with the true F + G score and the gain of choosing by the proxy, on the non-test HUC8s |
 | `proxy_pick.py` | seed-choosing pick, tested once on the test zones: kmedoids with 10 seeds, keep the seed with the best mean rank of AlphaEarth cover and pseudo cover (rule fixed from proxy_check.py); vs the kmedoids mean, with zones improved and worst drop |
 | `uncertainty.py` | uncertainty: A. spread across seeds (std, worst seed, range) of random/kmedoids + F / F + G / agent from fg_network.csv; B. trust in each prediction for F vs F + G (entropy, NLL, ECE, accuracy of most/least confident 20%, share of errors found among the least confident 10/20%), plus reliability tables |
+| `baselines.py` | published baselines vs F + G on the same zones, picks, budgets, seeds and scores: LightGBM, label propagation, Correct and Smooth, GCN, GraphSAGE (graph = the same 6 link types, equal weights); picks random, kmedoids, FeatProp; wins per HUC8 and Wilcoxon p for F + G vs each |
 
 Run from the repo root:
 
@@ -62,6 +63,7 @@ python label_selection/rare_pick.py --graph graph_UT_state --out graph_UT_state/
 python label_selection/proxy_check.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/proxy_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/uncertainty.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/baselines.py --graph graph_UT_state --out graph_UT_state/label_selection --picks kmedoids   # also --picks random, --picks featprop (one job each)
 ```
 
 `--load` uses the agent already saved by the agent.py run (no retraining), so the kmedoids rows match agent.md.
