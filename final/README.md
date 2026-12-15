@@ -1,6 +1,13 @@
 # final
 
-Final result: the whole state as one pool, no HUC8s.
+Two final tests, same data (every labelled field of the state, 2023, every HUC8), same budgets, seeds and scores:
+
+1. `final_test.py`: the whole state as **one pool**, no HUC8s (picks and models over all fields at once).
+2. `final_huc_test.py`: **per HUC8, one overall score**. Each HUC8 on its own (picks, inputs, links and models
+   inside the HUC8); then the predictions of all HUC8s are scored once over all fields of the state, not as a
+   mean of per-HUC8 scores.
+
+## 1. One pool
 
 - Every labelled field of the state (2023) is one pool. k = budget % of all fields is picked without labels,
   by one of 7 picks:
@@ -23,7 +30,8 @@ Final result: the whole state as one pool, no HUC8s.
 
 | file | what it does |
 |---|---|
-| `final_test.py` | the test above; writes `final_<pick>.csv` (after each budget; `--resume` skips budgets done) and `final.md` |
+| `final_test.py` | test 1; writes `final_<pick>.csv` (after each budget; `--resume` skips budgets done) and `final.md` |
+| `final_huc_test.py` | test 2; writes `preds_<pick>/<huc8>.npz` per HUC8 (a stopped job just runs again and skips HUC8s done), `final_huc_<pick>.csv` and `final_huc.md` |
 
 Run from the repo root, one job per pick (kgcover and clustercover are the slowest):
 
@@ -36,4 +44,34 @@ python final/final_test.py --graph graph_UT_state --out graph_UT_state/final --p
 python final/final_test.py --graph graph_UT_state --out graph_UT_state/final --picks kgcover
 python final/final_test.py --graph graph_UT_state --out graph_UT_state/final --picks clustercover
 python final/final_test.py --graph graph_UT_state --out graph_UT_state/final --report-only
+```
+
+## 2. Per HUC8, one overall score
+
+- Each HUC8: k = budget % of its fields (at least 1), picked inside it without labels; inputs standardised in the
+  HUC8; links and map neighbours inside the HUC8; every model trained on those picks only.
+- All HUC8s' predictions together, scored once over every field (full and unpicked, as in test 1).
+  k total = picks over all HUC8s; a small HUC8 still gets 1 pick, so it can be a bit above budget %.
+- Picks (12): the 7 of test 1, plus
+  - `vopt`, `vopt_rff`, `vopt_choose_rff`: uncertainty (V-optimal) pick, linear, kernel, kernel + choosing among
+    cluster starts (`vopt_choose_rff` is by far the slowest)
+  - `rare`: rare-class pick with the settings of `rare_pick.py --mode tune` (`--rare-theta`, default
+    `GRAPH/label_selection/rare_theta.json`). Caution: tuned with the labels of the 1000-4999-field HUC8s, which are scored here.
+  - `proxy`: seed choosing (the best of 10 kmedoids seeds by label-free cover scores). Caution: its rule was fixed
+    with the labels of the HUC8s under 5000 fields, which are scored here.
+- Models (14): the 12 of test 1, plus F + vote (`vote_test.py`) and F + map (`spatial_check.py`).
+  Not here: the agent (`agent.py`) and the class agent (`combine.py`): they learn from other HUC8s' labels, and
+  every HUC8 is scored here.
+
+Run from the repo root, one job per pick:
+
+```
+python final/final_huc_test.py --graph graph_UT_state --out graph_UT_state/final_huc --picks random
+```
+
+The same with `--picks` kmedoids, featprop, stratified, degree, kgcover, clustercover, vopt, vopt_rff,
+vopt_choose_rff, rare, proxy. Then:
+
+```
+python final/final_huc_test.py --graph graph_UT_state --out graph_UT_state/final_huc --report-only
 ```
