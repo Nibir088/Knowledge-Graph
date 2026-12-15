@@ -158,6 +158,10 @@ def make_pick(name, reg, a):
             return cache[k]
         return proxy
     f = get_pick(name)
+    if name.startswith("vopt"):                       # its caches hold the last HUC8 / the other vopt version
+        import vopt_pick
+        vopt_pick._PURE.clear()
+        vopt_pick._FEAT.clear()
     return lambda k, s: f(ctx, k, s)
 
 
