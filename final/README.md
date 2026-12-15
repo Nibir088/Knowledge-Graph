@@ -75,3 +75,20 @@ vopt_choose_rff, rare, proxy. Then:
 ```
 python final/final_huc_test.py --graph graph_UT_state --out graph_UT_state/final_huc --report-only
 ```
+
+## 3. Knowledge-graph attributes and split links
+
+`kg_attr_test.py`: does the model gain from knowing WHAT fields share, not only THAT they share something?
+Same setting as test 1 (one pool, same picks for every variant). Variants: base; +A (water-chain and catchment
+attributes of each field as inputs: source type well / surface / spring, right type, uses, priority year, flow,
+volume, place-of-use acres, catchment slope / elevation / precipitation / temperature, field acres); +S (same
+source split by kind of source, plus a same-owner link, one learned weight each); +A+S. Models F, F + G, RSAGE,
+RSAGE + G (and SAGE base / +A). Field columns that give the label away (IRR_Eff, LABEL, Label_Class) are never read.
+Also writes `kgattr_links.md`: for each link, fields reached and the share of linked fields with the same label
+(a diagnostic that uses the labels).
+
+```
+python final/kg_attr_test.py --graph graph_UT_state --out graph_UT_state/final_kgattr --picks random
+python final/kg_attr_test.py --graph graph_UT_state --out graph_UT_state/final_kgattr --picks kmedoids
+python final/kg_attr_test.py --graph graph_UT_state --out graph_UT_state/final_kgattr --report-only
+```
