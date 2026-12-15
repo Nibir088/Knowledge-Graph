@@ -32,6 +32,7 @@ method: one or two fields of such a class would otherwise swing the score. Their
 | `geometry_check.py` | does field size / shape (area, perimeter, compactness, elongation, convexity, vertices) or the spread of AlphaEarth pixels inside the field add to model F? 5-fold ceiling and at budgets 1 / 5 / 25%, plus medians by class |
 | `rare_pick.py` | step 1: label-free pick for F + G and the rare classes (weighted k-means on AlphaEarth + crop, field shape and map position, weights pulling toward distinct groups). `--mode tune` picks one setting per budget on the non-test HUC8s, kept only if it beats kmedoids on average and in most HUC8s (macro and minority), else kmedoids; `--mode test` runs it once on the test zones |
 | `proxy_check.py` | can a label-free score (F + G on pseudo-labels from k-means groups, pseudo-group cover, AlphaEarth cover) pick the better of many candidate subsets? correlation with the true F + G score and the gain of choosing by the proxy, on the non-test HUC8s |
+| `proxy_pick.py` | seed-choosing pick, tested once on the test zones: kmedoids with 10 seeds, keep the seed with the best mean rank of AlphaEarth cover and pseudo cover (rule fixed from proxy_check.py); vs the kmedoids mean, with zones improved and worst drop |
 
 Run from the repo root:
 
@@ -58,6 +59,7 @@ python label_selection/geometry_check.py --graph graph_UT_state --out graph_UT_s
 python label_selection/rare_pick.py --graph graph_UT_state --out graph_UT_state/label_selection --mode tune
 python label_selection/rare_pick.py --graph graph_UT_state --out graph_UT_state/label_selection --mode test
 python label_selection/proxy_check.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/proxy_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 ```
 
 `--load` uses the agent already saved by the agent.py run (no retraining), so the kmedoids rows match agent.md.
