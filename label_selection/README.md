@@ -35,6 +35,8 @@ method: one or two fields of such a class would otherwise swing the score. Their
 | `proxy_pick.py` | seed-choosing pick, tested once on the test zones: kmedoids with 10 seeds, keep the seed with the best mean rank of AlphaEarth cover and pseudo cover (rule fixed from proxy_check.py); vs the kmedoids mean, with zones improved and worst drop |
 | `uncertainty.py` | uncertainty: A. spread across seeds (std, worst seed, range) of random/kmedoids + F / F + G / agent from fg_network.csv; B. trust in each prediction for F vs F + G (entropy, NLL, ECE, accuracy of most/least confident 20%, share of errors found among the least confident 10/20%), plus reliability tables |
 | `baselines.py` | published baselines vs F + G on the same zones, picks, budgets, seeds and scores: LightGBM, label propagation, Correct and Smooth, GCN, GraphSAGE (graph = the same 6 link types, equal weights); picks random, kmedoids, FeatProp; wins per HUC8 and Wilcoxon p for F + G vs each |
+| `sage_g.py` | can G improve GraphSAGE? SAGE, SAGE + G (G on SAGE's probabilities), SAGE + G(F) (the G of F + G), link-type-aware RSAGE (one neighbour weight per link type) and RSAGE + G / G(F), vs SAGE: wins per HUC8 and Wilcoxon p |
+| `pooled.py` | pooled test, no HUC8s: all fields of the test zones (or `--all`: the state) as one region, k % picked from the whole pool (random, kmedoids, FeatProp), every model (baselines, F + G, SAGE + G, RSAGE), vs SAGE and vs F + G paired by seed |
 
 Run from the repo root:
 
@@ -64,6 +66,8 @@ python label_selection/proxy_check.py --graph graph_UT_state --out graph_UT_stat
 python label_selection/proxy_pick.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/uncertainty.py --graph graph_UT_state --out graph_UT_state/label_selection
 python label_selection/baselines.py --graph graph_UT_state --out graph_UT_state/label_selection --picks kmedoids   # also --picks random, --picks featprop (one job each)
+python label_selection/sage_g.py --graph graph_UT_state --out graph_UT_state/label_selection
+python label_selection/pooled.py --graph graph_UT_state --out graph_UT_state/label_selection --picks random   # also --picks kmedoids, --picks featprop (one job each)
 ```
 
 `--load` uses the agent already saved by the agent.py run (no retraining), so the kmedoids rows match agent.md.
