@@ -209,19 +209,23 @@ def main(argv=None):
     common.MIN_CLASS = a.min_class_fields
     a.out.mkdir(parents=True, exist_ok=True)
 
+    t0 = time.time()
+    print("loading fields ...", flush=True)
     f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
     ll = pq.read_table(a.graph / "nodes" / "field.parquet", columns=["id", "year", "lon", "lat"]).to_pandas()
     ll = ll[ll.year == a.year].drop_duplicates("id")[["id", "lon", "lat"]]
     f = f.merge(ll, on="id", how="left")
     f = f[f.lon.notna() & f.lat.notna()].reset_index(drop=True)
+    print(f"pixel spread and shapes ... {time.time() - t0:.0f} s", flush=True)
     sp = pixel_spread(a.graph, a.year, a.out / f"aef_std_{a.year}.parquet")
     sp = pd.DataFrame({"id": sp.id, "spread_mean": sp[[c for c in sp.columns if c.startswith("S")]].mean(axis=1)})
-    f = f.merge(shape_features(a.graph, a.year, f.id), on="id", how="left").merge(sp, on="id", how="left")
+    f = f.merge(shape_features(a.graph, a.year, f.id, a.out / f"shape_{a.year}.parquet"), on="id", how="left").merge(sp, on="id", how="left")
     lat0 = np.deg2rad(f.lat.mean())
     size = f.huc8.value_counts()
+    print(f"graph links ... {time.time() - t0:.0f} s", flush=True)
     ti, tj = touching(a.graph, f.id)
     gr = groups(a.graph, f.id)
-    t0 = time.time()
+    print(f"ready, {time.time() - t0:.0f} s", flush=True)
     rows = []
 
     if a.mode == "tune":
@@ -235,9 +239,10 @@ def main(argv=None):
                 k = max(1, round(b / 100 * reg["n"]))
                 for s in range(a.tune_seeds):
                     for th in [None] + grid:
+                        print(f"  huc8 {h8} budget {b:g}% seed {s} setting {label(th)}", end="\r", flush=True)
                         rows.append({"huc8": h8, "budget": b, "seed": s, "pick": label(th),
                                      **evaluate(reg, pick_theta(reg, k, s, th), s)})
-                print(f"huc8 {h8} ({reg['n']} fields) budget {b:g}% done, {time.time() - t0:.0f} s")
+                print(f"huc8 {h8} ({reg['n']} fields) budget {b:g}% done, {time.time() - t0:.0f} s", flush=True)
         d = pd.DataFrame(rows)
         d.to_csv(a.out / "rare_tune.csv", index=False)
         sd = d.groupby(["pick", "budget", "huc8"]).mean(numeric_only=True)
@@ -290,11 +295,12 @@ def main(argv=None):
             th = chosen[f"{tuned[np.abs(tuned - b).argmin()]:g}"]
             k = max(1, round(b / 100 * reg["n"]))
             for s in range(a.seeds):
+                print(f"  huc8 {h8} budget {b:g}% seed {s}", end="\r", flush=True)
                 base = evaluate(reg, pick_theta(reg, k, s, None), s)
                 rows.append({"huc8": h8, "budget": b, "seed": s, "pick": "kmedoids", **base})
                 new = base if th is None else evaluate(reg, pick_theta(reg, k, s, th), s)
                 rows.append({"huc8": h8, "budget": b, "seed": s, "pick": "step1", "setting": label(th), **new})
-        print(f"huc8 {h8} ({reg['n']} fields) done, {time.time() - t0:.0f} s")
+        print(f"huc8 {h8} ({reg['n']} fields) done, {time.time() - t0:.0f} s", flush=True)
     d = pd.DataFrame(rows)
     d.to_csv(a.out / "rare_test.csv", index=False)
     sd = d.groupby(["pick", "budget", "huc8"]).mean(numeric_only=True)

@@ -39,7 +39,13 @@ from vote_test import get_pick
 SHAPE = ["log_area", "log_perimeter", "compactness", "elongation", "convexity", "log_vertices"]
 
 
-def shape_features(graph: Path, year: int, ids: pd.Series) -> pd.DataFrame:
+def shape_features(graph: Path, year: int, ids: pd.Series, cache: Path | None = None) -> pd.DataFrame:
+    """Shape values of the fields in ids (saved to `cache` once, then read from it)."""
+    if cache is not None and cache.exists():
+        out = pd.read_parquet(cache)
+        if set(ids).issubset(set(out.id)):
+            return out[out.id.isin(ids)]
+    print("[shape] computing field shapes ...", flush=True)
     g = pq.read_table(graph / "nodes" / "field.parquet", columns=["id", "year", "geometry"]).to_pandas()
     g = g[(g.year == year) & g.id.isin(ids)].drop_duplicates("id")
     geom = shapely.from_wkb(g.geometry.to_numpy())
@@ -47,14 +53,13 @@ def shape_features(graph: Path, year: int, ids: pd.Series) -> pd.DataFrame:
     geom = shapely.transform(geom, lambda c: c * np.array([111320 * np.cos(lat0), 110570]))   # metres
     area, per = shapely.area(geom), shapely.length(geom)
     rect = shapely.minimum_rotated_rectangle(geom)
-    rc = shapely.get_coordinates(shapely.get_exterior_ring(rect) if hasattr(shapely, "get_exterior_ring")
-                                 else shapely.boundary(rect), return_index=True)
+    xy, idx = shapely.get_coordinates(shapely.boundary(rect), return_index=True)
     side1, side2 = np.full(len(geom), np.nan), np.full(len(geom), np.nan)
-    xy, idx = rc
-    for i in np.unique(idx):
-        p = xy[idx == i]
-        if len(p) >= 3:
-            side1[i], side2[i] = np.linalg.norm(p[1] - p[0]), np.linalg.norm(p[2] - p[1])
+    first, start, cnt = np.unique(idx, return_index=True, return_counts=True)   # idx is sorted: one run per field
+    ok = cnt >= 3
+    s0 = start[ok]
+    side1[first[ok]] = np.linalg.norm(xy[s0 + 1] - xy[s0], axis=1)
+    side2[first[ok]] = np.linalg.norm(xy[s0 + 2] - xy[s0 + 1], axis=1)
     hull = shapely.area(shapely.convex_hull(geom))
     out = pd.DataFrame({
         "id": g.id.to_numpy(),
@@ -64,6 +69,9 @@ def shape_features(graph: Path, year: int, ids: pd.Series) -> pd.DataFrame:
         "convexity": area / np.maximum(hull, 1e-9),
         "log_vertices": np.log(shapely.get_num_coordinates(geom).astype(float))})
     out["elongation"] = np.log(out.elongation.clip(1, 1e3))
+    if cache is not None:
+        out.to_parquet(cache, index=False)
+        print(f"[shape] {len(out)} fields -> {cache}", flush=True)
     return out
 
 
@@ -120,7 +128,7 @@ def main(argv=None):
     f = load_fields(a.graph, a.year, a.out / f"aef_{a.year}.parquet")
     sp = pixel_spread(a.graph, a.year, a.out / f"aef_std_{a.year}.parquet")
     SPREAD = [c for c in sp.columns if c != "id"]
-    f = f.merge(shape_features(a.graph, a.year, f.id), on="id", how="left").merge(sp, on="id", how="left")
+    f = f.merge(shape_features(a.graph, a.year, f.id, a.out / f"shape_{a.year}.parquet"), on="id", how="left").merge(sp, on="id", how="left")
     size = f.huc8.value_counts()
     test = sorted(size[size >= a.min_fields].index)
     pick = get_pick("kmedoids")
