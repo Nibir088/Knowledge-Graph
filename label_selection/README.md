@@ -37,6 +37,7 @@ method: one or two fields of such a class would otherwise swing the score. Their
 | `baselines.py` | published baselines vs F + G on the same zones, picks, budgets, seeds and scores: LightGBM, label propagation, Correct and Smooth, GCN, GraphSAGE (graph = the same 6 link types, equal weights); picks random, kmedoids, FeatProp; wins per HUC8 and Wilcoxon p for F + G vs each |
 | `sage_g.py` | can G improve GraphSAGE? SAGE, SAGE + G (G on SAGE's probabilities), SAGE + G(F) (the G of F + G), link-type-aware RSAGE (one neighbour weight per link type) and RSAGE + G / G(F), vs SAGE: wins per HUC8 and Wilcoxon p |
 | `pooled.py` | pooled test, no HUC8s: all fields of the test zones (or `--all`: the state) as one region, k % picked from the whole pool (random, kmedoids, FeatProp), every model (baselines, F + G, SAGE + G, RSAGE), vs SAGE and vs F + G paired by seed |
+| `huc_count.py` | how many HUC8s and fields: fields left out at each step (not agricultural, no label, no HUC8, no AlphaEarth, no map position), HUC8s by size group with their share of the fields, one row per HUC8 |
 
 Run from the repo root:
 
