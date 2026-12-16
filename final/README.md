@@ -92,3 +92,25 @@ python final/kg_attr_test.py --graph graph_UT_state --out graph_UT_state/final_k
 python final/kg_attr_test.py --graph graph_UT_state --out graph_UT_state/final_kgattr --picks kmedoids
 python final/kg_attr_test.py --graph graph_UT_state --out graph_UT_state/final_kgattr --report-only
 ```
+
+## 4. Utah hazards from KnowWhereGraph, marked on every field
+
+`kwg_hazards.py`: reads a KnowWhereGraph dump (Parquet files with columns subject, predicate, object) and finds
+every hazard event placed in a Utah county: drought, frost, heat, flood, hail, wind, winter, wildfire (NIFC) and
+burn areas (MTBS). An event is placed in a county by a spatial link to the county or to a place inside it (a cell,
+a forecast zone linked to at most 3 counties), else through one linked node such as a fire's point of origin, else
+by its own county code. Places linked to the whole state are not used. For each event it follows the links out
+(4 steps) to get start and end dates, crop damage, property damage and acres burnt.
+
+Every field then gets, for its county, in its survey year (`_y0`) and the year before (`_y1`): number of events per
+group, days in drought, crop damage, property damage and fire acres. These are county-level numbers: every field in
+a county gets the same values.
+
+Outputs: `utah_hazards.csv` (one row per event and county), `county_year_hazards.csv`, `field_hazards.parquet`
+(id, year, County, fips and the hazard columns), `utah_hazard_triples.parquet` (every triple kept) and
+`kwg_hazards.md` (counts per type, how events were placed, events per year, field coverage, one example of each
+type). Needs `pip install duckdb`. Run as a job: it scans the whole dump about ten times.
+
+```
+python final/kwg_hazards.py --kwg "PATH/TO/kwg" --graph graph_UT_state --out graph_UT_state/kwg_hazards
+```
