@@ -34,14 +34,20 @@ Options: `--year 2023`, `--tasks irrigation crop fallow`, `--picks random kmedoi
 
 ## Qwen reasoning over the knowledge graph
 
-`qwen_step.py`: for the fields where Copy + F + G is least sure (the hard 10%, at most 2,000 per run), it writes the
-field's facts from the knowledge graph as text and asks Qwen for this year's label with a confidence and a one-line
-reason. The facts: last 3 years (crop, irrigation, land use), size and county, satellite change, water rights and
-sources, catchment, this year's labels of the picked fields linked to it, last year's labels of touching fields, and
-the model's estimate. Nothing from this year's survey except the picked labels. Qwen's answer is combined with the
-model; the weight is chosen on picked fields treated as unknown. Reports full macro-F1, accuracy, accuracy on
-changed fields and on hard fields: Copy, Copy + F + G, + Qwen, Qwen alone. Examples (prompt, answer, true label) in
-`qwen/examples_<task>.md`.
+`qwen_step.py`: for the fields where Copy + F + G is least sure (the hard 10%, at most 2,000 per run), it gives
+Qwen the field's facts from the knowledge graph as JSON and asks: did the field change since last year, and what is
+it now? The facts: full history and how many years in a row it kept its state, size, county, catchment, satellite
+change (level and percentile), water rights and sources, linked picked fields (their label now, how many changed and
+to what), touching fields last year, the share of picked fields that changed, and the model's top 3 and its change
+probability. Nothing from this year's survey except the picked labels.
+
+Qwen thinks first (`--reasoning low`), then fills a fixed answer form that the vLLM server enforces (JSON schema):
+history_pattern, change_due, satellite_signal, other_evidence, changed, answer, confidence, reason. Its answer is
+combined with the model; the weight is chosen on picked fields treated as unknown. Reports full macro-F1, accuracy,
+accuracy on changed fields and on hard fields. Every answer is saved in `qwen/answers_*.parquet`, and `qwen.md`
+ends with "Does Qwen reason?": does it predict real changes (precision, recall, right new label), is its stated
+evidence real (true change rate behind each value), does its satellite step follow the number it was given.
+Examples (prompt, answer, true label) in `qwen/examples_<task>.md`.
 
 Model: **Qwen3.8-27B** (August 2026, about 56 GB in BF16), split over **two A100s** (40 or 80 GB), with a standard
 vLLM release. Qwen4-35B-A3B also works (`Qwen/Qwen4-35B-A3B-FP8` as the first argument) but needs an H100 / H200

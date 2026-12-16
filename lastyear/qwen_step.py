@@ -8,17 +8,20 @@ LLM reasoning over the knowledge graph, on top of lastyear_test.py (same pool, p
 For every task, pick, budget and seed:
 1 Copy + F + G gives every field a probability for each class (last year's label as prior, see lastyear_test.py).
 2 Hard fields: among the fields not picked, the --hard-share % where Copy + F + G is least sure (at most --max-hard).
-3 Each hard field is written as text from the knowledge graph, with nothing from this year's survey except the
-  labels of the picked fields:
-    the field's last 3 years (crop, irrigation method, land-use group), size and county;
-    how much its satellite picture changed since last year (compared with the other fields);
-    its water: number of water rights, earliest priority year, kinds of source (well, river or canal, spring),
-      kinds of right, uses, total flow, whether it is in a canal company's delivery area;
-    its catchment: elevation, yearly rain and temperature;
-    linked fields: this year's labels of the picked fields linked to it (touching, same place of use, same water
-      right, same source, same canal, 10 nearest), and last year's labels of the fields touching it;
-    the model's estimate (Copy + F + G, top 3 classes).
-  Qwen answers with JSON: the class, a confidence 0..1 and one sentence of reason.
+3 Each hard field's facts are taken from the knowledge graph and given to Qwen as JSON, with nothing from this
+  year's survey except the labels of the picked fields:
+    history back to the first year in the graph (crop, irrigation method, land-use group) and how many years in a
+      row it kept last year's state; size, county, catchment elevation, rain and temperature;
+    how much its satellite picture changed since last year (level and percentile among fields);
+    its water: rights, earliest priority year, kinds of source, kinds of right, uses, flow, canal delivery area;
+    linked picked fields (touching, same place of use / right / source / canal, 10 nearest): their label now, how
+      many changed since last year and to what; fields touching it: last year's labels, how many changed the year
+      before; the share of picked fields that changed since last year;
+    the statistical model (Copy + F + G): top 3 classes and its probability that the field changed.
+  The question: did the field change since last year, and what is it now? Qwen fills a fixed answer form (a JSON
+  schema the server enforces, so every answer parses): history_pattern, change_due (yes / no / unclear),
+  satellite_signal (change / no change / unknown), other_evidence, changed (yes / no), answer (one of the
+  classes), confidence, reason. With --reasoning low (default) it thinks before filling the form.
 4 Combined: log P(Copy + F + G) + w log P(Qwen), where P(Qwen) gives the answer its confidence (kept within
   0.05..0.95) and splits the rest over the other classes. w is chosen from 0, 0.25, 0.5, 1, 2, 4 by accuracy on
   calibration fields: half the picked fields are held out (Copy + F + G refit on the other half, their labels
@@ -31,12 +34,16 @@ hard fields.
 On Rivanna: lastyear/run_qwen.sbatch starts a vLLM server on one GPU and runs this script against it.
 Model: Qwen3.8-27B (Aug 2026, BF16, about 56 GB: two A100s of 40 or 80 GB, vLLM >= 0.17). Qwen4-35B-A3B also
 works (--model Qwen/Qwen4-35B-A3B-FP8) but needs an H100 / H200 and vLLM >= 0.36.
---reasoning off (default) answers directly; low / high let Qwen think first (slower, more tokens). Answers are greedy
+--reasoning low (default) lets Qwen think before answering; off answers directly (faster). Answers are greedy
 (temperature 0) so a rerun gives the same answer.
 Backends: vllm (runs the model in this job, needs a GPU and `pip install vllm`), openai (a running OpenAI-compatible
 server, e.g. `vllm serve MODEL`, at --api-base), rule (no model: answers the model's estimate; only to test the
 pipeline). Answers are cached in FOLDER/qwen/cache.jsonl by model and prompt, so a stopped job does not ask again.
-Outputs in FOLDER/qwen: qwen_<task>.csv, examples_<task>.md (prompts, answers, true labels), qwen.md.
+Outputs in FOLDER/qwen: qwen_<task>.csv, examples_<task>.md (prompts, answers, true labels),
+answers_<task>_<pick>_<budget>_<seed>.parquet (every answer and its form, the model's estimate, the truth), and
+qwen.md with scores and the check "Does Qwen reason?": how often it keeps last year's label, precision and recall
+of its "changed", accuracy on truly changed fields, the true change rate behind each value of its evidence steps
+(grounded?), and whether satellite_signal follows the percentile it was given (faithful?).
 """
 from __future__ import annotations
 
@@ -69,19 +76,42 @@ from common import edges
 from fg_network import scores
 from kg_attr_test import kind, water_chain
 
-TASK_Q = {
-    "irrigation": "the irrigation method of this field this year",
-    "crop": "the crop (land use) of this field this year",
-    "fallow": "whether this field is Fallow (idle, not cropped) or Not fallow this year",
-}
-SYSTEM = ("You are an agronomist who knows Utah farming, crop rotations, water rights and irrigation. "
-          "You estimate a field's current state from its history and the facts given. Answer with JSON only.")
+PROMPT_VERSION = "structured-v1"
+TASK_THING = {"irrigation": "irrigation method", "crop": "crop", "fallow": "fallow status (Fallow or Not fallow)"}
+SYSTEM = (
+    "You are an agronomist who knows Utah farming, crop rotations, water rights and irrigation. You get one farm "
+    "field's facts from a knowledge graph as JSON and decide its state this year. Work through the steps of the "
+    "answer form in order and base each step on the facts given and on your agronomic knowledge:\n"
+    "1 history_pattern: what the field's history shows (for example how many years in the same state).\n"
+    "2 change_due: whether a change is due from that history (rotation, stand age, fallowing): yes, no or unclear.\n"
+    "3 satellite_signal: what the satellite change says: change, no change or unknown.\n"
+    "4 other_evidence: what water, place, linked fields and the statistical model add.\n"
+    "5 changed: whether the field's state changed since last year: yes or no.\n"
+    "6 answer: the state this year, one of the options. If changed is no, it is last year's state.\n"
+    "7 confidence: 0 to 1.  8 reason: one sentence.\n"
+    "Answer only with the JSON form.")
 W_GRID = [0.0, 0.25, 0.5, 1.0, 2.0, 4.0]
 
 
+def schema(classes) -> dict:
+    """The answer form (JSON schema, enforced by the server): reasoning steps first, the answer after them."""
+    return {"type": "object", "additionalProperties": False,
+            "properties": {
+                "history_pattern": {"type": "string"},
+                "change_due": {"type": "string", "enum": ["yes", "no", "unclear"]},
+                "satellite_signal": {"type": "string", "enum": ["change", "no change", "unknown"]},
+                "other_evidence": {"type": "string"},
+                "changed": {"type": "string", "enum": ["yes", "no"]},
+                "answer": {"type": "string", "enum": [str(c) for c in classes]},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                "reason": {"type": "string"}},
+            "required": ["history_pattern", "change_due", "satellite_signal", "other_evidence", "changed", "answer",
+                         "confidence", "reason"]}
+
+
 # ---------------------------------------------------------------- facts from the knowledge graph
-def history(graph: Path, ids: pd.Series, year: int, depth: int = 3):
-    """List of DataFrames (one per year back): crop, method, landuse group of the same field."""
+def history(graph: Path, ids: pd.Series, year: int, depth: int = 6):
+    """List of DataFrames (one per year back, as far as the graph goes): crop, method, landuse group."""
     py = pq.read_table(graph / "edges" / "previous_year.parquet").to_pandas()
     py = py[(py.src_type == "field") & (py.dst_type == "field")]
     fl = pq.read_table(graph / "nodes" / "field.parquet",
@@ -90,6 +120,8 @@ def history(graph: Path, ids: pd.Series, year: int, depth: int = 3):
     out = []
     for d in range(1, depth + 1):
         e = py[py.year_old == year - d].sort_values("iou", ascending=False).drop_duplicates("src")
+        if e.empty:
+            break
         cur = cur.map(e.set_index("src").dst)
         o = fl[fl.year == year - d].drop_duplicates("id").set_index("id")
         out.append(pd.DataFrame({"crop": cur.map(o.Description), "method": cur.map(o.IRR_Method),
@@ -97,50 +129,46 @@ def history(graph: Path, ids: pd.Series, year: int, depth: int = 3):
     return out
 
 
-def water_text(graph: Path, f: pd.DataFrame):
-    """One sentence per field about its water (from the water-right chain)."""
+def water_facts(graph: Path, f: pd.DataFrame):
+    """One dict per field about its water (from the water-right chain)."""
     fp, fr, rp = water_chain(graph, f.id)
     n = len(f)
     deliv = f.id.isin(edges(graph, "covers", "delivery_area", "field").dst).to_numpy()
-    txt = np.array(["No recorded water right or place of use."] * n, dtype=object)
+    has_pou = np.isin(np.arange(n), fp.row)
+    out = [{"water_rights": 0, "place_of_use": bool(has_pou[r]), "canal_delivery_area": bool(deliv[r])}
+           for r in range(n)]
     if len(rp):
         rp = rp.assign(kind=rp.TYPE.map(kind),
                        yr=pd.to_numeric(rp.PRIORITY.astype(str).str[:4], errors="coerce"),
                        cfs=pd.to_numeric(rp.CFS, errors="coerce"))
-        names = {"well": "well (underground)", "surface": "river or canal (surface)", "spring": "spring",
-                 "other": "other"}
+        names = {"well": "well", "surface": "river or canal", "spring": "spring", "other": "other"}
         for r, g in rp.groupby("row"):
             yr = g.yr[(g.yr >= 1800) & (g.yr <= 2030)]
-            kinds = ", ".join(f"{names[k]} x{c}" for k, c in g.drop_duplicates("point").kind.value_counts().items())
-            tor = ", ".join(sorted(set(g.TYPE_OF_RIGHT.dropna().astype(str)))[:4])
-            uses = "".join(sorted(set("".join(g.USES.dropna().astype(str)))))
-            txt[r] = (f"{g.right.nunique()} water right(s), earliest priority {int(yr.min()) if len(yr) else 'unknown'}; "
-                      f"sources: {kinds}; right types: {tor or 'unknown'}; use codes: {uses or 'unknown'}; "
-                      f"total flow {g.drop_duplicates('point').cfs.sum():.2f} cfs.")
-    has_pou = np.isin(np.arange(n), fp.row)
-    for r in np.flatnonzero(has_pou & (txt == "No recorded water right or place of use.")):
-        txt[r] = "Has a place of use but no active diversion point."
-    txt = np.array([t + (" In a canal company's delivery area." if dl else "") for t, dl in zip(txt, deliv)],
-                   dtype=object)
-    return txt
+            pts = g.drop_duplicates("point")
+            out[r].update({
+                "water_rights": int(g.right.nunique()),
+                "earliest_priority_year": int(yr.min()) if len(yr) else None,
+                "sources": {names[k]: int(c) for k, c in pts.kind.value_counts().items()},
+                "right_types": sorted(set(g.TYPE_OF_RIGHT.dropna().astype(str)))[:4],
+                "use_codes": "".join(sorted(set("".join(g.USES.dropna().astype(str))))),
+                "total_flow_cfs": round(float(pts.cfs.sum()), 2)})
+    return out
 
 
-def place_text(graph: Path, f: pd.DataFrame, year: int):
+def place_facts(graph: Path, f: pd.DataFrame, year: int):
     fl = pq.read_table(graph / "nodes" / "field.parquet", columns=["id", "year", "Acres", "County"]).to_pandas()
     fl = fl[fl.year == year].drop_duplicates("id").set_index("id")
     cc = ["MinElevSmo", "precip_mm_yr", "temp_c_yr"]
     cat = pq.read_table(graph / "nodes" / "catchment.parquet", columns=["id"] + cc).to_pandas()
     ct = edges(graph, "contains", "catchment", "field").rename(columns={"src": "id", "dst": "field"})
     ct = ct.drop_duplicates("field").merge(cat, on="id").set_index("field").reindex(f.id)
-    ac = pd.to_numeric(fl.Acres.reindex(f.id), errors="coerce").to_numpy()
+    num = lambda s, k=1.0, d=1: [None if not np.isfinite(v) else round(float(v) * k, d)
+                                 for v in pd.to_numeric(s, errors="coerce").to_numpy()]
+    ac, el, pr, te = num(fl.Acres.reindex(f.id)), num(ct.MinElevSmo, 0.01, 0), num(ct.precip_mm_yr, 1, 0), \
+        num(ct.temp_c_yr)
     co = fl.County.reindex(f.id).astype(str).to_numpy()
-    el = pd.to_numeric(ct.MinElevSmo, errors="coerce").to_numpy() / 100
-    pr = pd.to_numeric(ct.precip_mm_yr, errors="coerce").to_numpy()
-    te = pd.to_numeric(ct.temp_c_yr, errors="coerce").to_numpy()
-    fmt = lambda v, s: "unknown" if not np.isfinite(v) else s.format(v)
-    return np.array([f"{fmt(a, '{:.1f}')} acres, {c} County, Utah. Catchment: elevation {fmt(e, '{:.0f}')} m, "
-                     f"rain {fmt(p, '{:.0f}')} mm/year, mean temperature {fmt(t, '{:.1f}')} C."
-                     for a, c, e, p, t in zip(ac, co, el, pr, te)], dtype=object)
+    return [{"acres": a, "county": c, "catchment": {"elevation_m": e, "rain_mm_per_year": p, "mean_temp_c": t}}
+            for a, c, e, p, t in zip(ac, co, el, pr, te)]
 
 
 def link_mats(S):
@@ -159,18 +187,24 @@ def link_mats(S):
     return T, M, K
 
 
-def counts(labels) -> str:
-    v = pd.Series(labels).value_counts()
-    return ", ".join(f"{k} {c}" for k, c in v.items()) if len(v) else "none"
+def tally(labels) -> dict:
+    return {str(k): int(c) for k, c in pd.Series(labels, dtype=object).value_counts().items()}
+
+
+def fallow_of(crop):
+    return None if crop is None or (isinstance(crop, float) and np.isnan(crop)) else (
+        "Fallow" if str(crop).strip() == "Fallow/Idle" else "Not fallow")
 
 
 class Facts:
+    """The knowledge-graph facts of every field, and the prompt (facts as JSON) for one field."""
+
     def __init__(self, S, graph, year, tasks):
         f = S["f"]
         self.S, self.year = S, year
         self.hist = history(graph, f.id, year)
-        self.water = water_text(graph, f)
-        self.place = place_text(graph, f, year)
+        self.water = water_facts(graph, f)
+        self.place = place_facts(graph, f, year)
         self.T, self.M, self.K = link_mats(S)
         ch = S["L"].ae_change.to_numpy()
         ok = np.isfinite(ch)                     # any field with a field last year (even a non-farm one)
@@ -178,35 +212,83 @@ class Facts:
         self.change_pct[np.flatnonzero(ok)] = pd.Series(ch[ok]).rank(pct=True).to_numpy()
         self.last = {t: np.asarray(ly.task_label(S["L"].fillna({"Description": "", "IRR_Method": ""}), t), dtype=object)
                      for t in tasks}
+        for t in tasks:
+            self.last[t][~S["has"]] = None
+        self.seq = {}                            # per task: the field's state 1, 2, ... years back
+        for t in tasks:
+            cols = []
+            for H in self.hist:
+                v = H.method if t == "irrigation" else H.crop
+                cols.append(v.map(fallow_of) if t == "fallow" else v.where(v.notna(), None))
+            self.seq[t] = np.stack([c.to_numpy(dtype=object) for c in cols], 1) if cols else \
+                np.empty((S["n"], 0), dtype=object)
+        self.run = {t: self.run_length(self.seq[t]) for t in tasks}
+        # did each field change between 2 and 1 years back (None if unknown)
+        self.prev_change = {t: np.array([None if (q.shape[0] < 2 or q[0] is None or q[1] is None) else bool(q[0] != q[1])
+                                         for q in self.seq[t]], dtype=object) if self.seq[t].shape[1] >= 2 else
+                            np.full(S["n"], None, dtype=object) for t in tasks}
 
-    def prompt(self, task, r, sel_mask, yi, classes, post) -> str:
-        h = []
+    @staticmethod
+    def run_length(seq):
+        out = np.zeros(len(seq), int)
+        for r, q in enumerate(seq):
+            if len(q) and q[0] is not None:
+                k = 1
+                while k < len(q) and q[k] == q[0]:
+                    k += 1
+                out[r] = k
+        return out
+
+    @staticmethod
+    def changed_share(copy, mask, yi):
+        """Share of the picked fields (with a last year) whose label changed since last year."""
+        ok = mask & (copy != -2)
+        return round(float(np.mean(copy[ok] != yi[ok])), 3) if ok.any() else None
+
+    def facts(self, task, r, mask, yi, classes, post, copy, share) -> dict:
+        hist = []
         for d, H in enumerate(self.hist, 1):
-            c, m, lu = H.crop.iloc[r], H.method.iloc[r], H.lu.iloc[r]
-            h.append(f"  {self.year - d}: " + ("no record" if pd.isna(c) else f"crop {c}, irrigation {m}, land use {lu}"))
+            c = H.crop.iloc[r]
+            hist.append({"year": self.year - d} | ({"record": "none"} if pd.isna(c) else
+                        {"crop": c, "irrigation": H.method.iloc[r], "land_use": H.lu.iloc[r]}))
         p = self.change_pct[r]
-        chg = ("no picture last year" if not np.isfinite(p) else
-               f"{'large' if p > 0.9 else 'moderate' if p > 0.6 else 'small'} (more than {p:.0%} of fields)")
+        sat = {"level": "no picture last year"} if not np.isfinite(p) else {
+            "level": "large" if p > 0.9 else "moderate" if p > 0.6 else "small",
+            "percentile_among_fields": round(float(p), 2)}
         linked = set(self.T[r].indices) | set((self.M[r] @ self.M.T).indices) | set(self.K[r].indices)
         linked.discard(r)
-        lp = [classes[yi[j]] for j in linked if sel_mask[j]]
-        tl = [self.last[task][j] for j in self.T[r].indices if self.last[task][j] not in ("", "nan")]
+        lk = [j for j in linked if mask[j]]
+        now_l = [str(classes[yi[j]]) for j in lk]
+        chg_l = [str(classes[yi[j]]) for j in lk if self.last[task][j] not in ("", "nan", None)
+                 and self.last[task][j] != classes[yi[j]]]
+        tj = self.T[r].indices
         top = np.argsort(-post[r])[:3]
-        est = ", ".join(f"{classes[c]} {post[r, c]:.2f}" for c in top)
-        opts = "; ".join(classes)
-        return (f"Question: what is {TASK_Q[task]} ({self.year})? Most fields keep last year's state; say a change only "
-                f"if the facts point to one.\nOptions: {opts}\n"
-                'Reply with JSON only: {"answer": "<one option exactly>", "confidence": <0 to 1>, '
-                '"reason": "<one sentence>"}\n\n'
-                f"Field facts ({self.year}):\n"
-                f"- Size and place: {self.place[r]}\n"
-                f"- History:\n" + "\n".join(h) + "\n"
-                f"- Satellite picture change since last year: {chg}.\n"
-                f"- Water: {self.water[r]}\n"
-                f"- Linked fields already surveyed this year (same water right, source, canal, touching or nearby): "
-                f"{counts(lp)}.\n"
-                f"- Touching fields last year: {counts(tl)}.\n"
-                f"- A statistical model's estimate: {est}.")
+        thing = TASK_THING[task]
+        out = {
+            "field": self.place[r],
+            "history": hist,
+            f"years_in_a_row_with_last_years_{task}": int(self.run[task][r]),
+            "satellite_change_since_last_year": sat,
+            "water": self.water[r],
+            "linked_fields_surveyed_this_year": {
+                "count": len(lk), f"{task}_now": tally(now_l),
+                "changed_since_last_year": len(chg_l), "changed_to": tally(chg_l)},
+            "touching_fields": {
+                f"{task}_last_year": tally([self.last[task][j] for j in tj
+                                           if self.last[task][j] not in ("", "nan", None)]),
+                "changed_the_year_before": int(sum(1 for j in tj if self.prev_change[task][j] is True)),
+                "count": int(len(tj))},
+            f"share_of_surveyed_fields_whose_{task}_changed_since_last_year": share,
+            "statistical_model": {"top_3": {str(classes[c]): round(float(post[r, c]), 2) for c in top},
+                                  "probability_changed": round(float(1 - post[r, copy[r]]), 2) if copy[r] >= 0
+                                  else 1.0 if copy[r] == -1 else None},
+        }
+        return out
+
+    def prompt(self, task, r, mask, yi, classes, post, copy, share) -> str:
+        return (f"Task: decide this field's {TASK_THING[task]} in {self.year}: did it change since last year, and "
+                f"what is it now?\nOptions: {'; '.join(map(str, classes))}\n\nField facts (JSON):\n"
+                + json.dumps(self.facts(task, r, mask, yi, classes, post, copy, share), indent=1, default=str))
 
 
 # ---------------------------------------------------------------- the model
@@ -223,8 +305,9 @@ class Asker:
                     pass
         self.llm = None
 
-    def key(self, prompt):
-        return hashlib.sha1((self.a.model + "\n" + self.a.reasoning + "\n" + prompt).encode()).hexdigest()
+    def key(self, prompt, sch):
+        return hashlib.sha1("\n".join([PROMPT_VERSION, self.a.model, self.a.reasoning, json.dumps(sch), prompt])
+                            .encode()).hexdigest()
 
     def template_kwargs(self):
         """Thinking control: Qwen4 takes reasoning_effort (off, low, high, xhigh); Qwen3 / 3.x take enable_thinking."""
@@ -236,43 +319,57 @@ class Asker:
         return {}
 
     def max_tokens(self):
-        return self.a.max_tokens or (200 if self.a.reasoning == "off" else 4096)
+        return self.a.max_tokens or (600 if self.a.reasoning == "off" else 4096)
 
-    def ask(self, prompts):
-        keys = [self.key(p) for p in prompts]
+    def ask(self, prompts, sch):
+        keys = [self.key(p, sch) for p in prompts]
+        if self.a.backend == "rule":             # test answers are never cached
+            return self._run(prompts, sch)
         todo = [i for i, k in enumerate(keys) if k not in self.cache]
         if todo:
-            texts = self._run([prompts[i] for i in todo])
+            texts = self._run([prompts[i] for i in todo], sch)
             with self.cache_path.open("a") as fh:
                 for i, t in zip(todo, texts):
                     self.cache[keys[i]] = t
                     fh.write(json.dumps({"key": keys[i], "text": t}) + "\n")
         return [self.cache[k] for k in keys]
 
-    def _run(self, prompts):
+    def _run(self, prompts, sch):
         b = self.a.backend
         conv = lambda p: [{"role": "system", "content": SYSTEM}, {"role": "user", "content": p}]
-        if b == "rule":
+        if b == "rule":                          # no model: fills the form from the statistical model's estimate
             out = []
             for p in prompts:
-                m = re.search(r"estimate: ([^,]+?) (\d\.\d+)", p)
-                out.append(json.dumps({"answer": m.group(1) if m else "", "confidence": 0.6, "reason": "model estimate"}))
+                fx = json.loads(p.split("Field facts (JSON):\n", 1)[1])
+                top = next(iter(fx["statistical_model"]["top_3"]))
+                out.append(json.dumps({"history_pattern": "", "change_due": "unclear", "satellite_signal": "unknown",
+                                       "other_evidence": "", "changed": "no", "answer": top, "confidence": 0.6,
+                                       "reason": "statistical model estimate"}))
             return out
         if b == "vllm":
+            from vllm import LLM, SamplingParams
             if self.llm is None:
-                from vllm import LLM, SamplingParams
                 self.llm = LLM(model=self.a.model, max_model_len=self.a.max_len, gpu_memory_utilization=0.9,
                                tensor_parallel_size=self.a.tp, trust_remote_code=True)
-                self.sp = SamplingParams(temperature=0.0, max_tokens=self.max_tokens())
+            try:
+                from vllm.sampling_params import StructuredOutputsParams
+                spar = SamplingParams(temperature=0.0, max_tokens=self.max_tokens(),
+                                      structured_outputs=StructuredOutputsParams(json=sch))
+            except ImportError:                  # older vLLM
+                from vllm.sampling_params import GuidedDecodingParams
+                spar = SamplingParams(temperature=0.0, max_tokens=self.max_tokens(),
+                                      guided_decoding=GuidedDecodingParams(json=sch))
             ct = self.template_kwargs()
             kw = {"chat_template_kwargs": ct} if ct else {}
-            res = self.llm.chat([conv(p) for p in prompts], self.sp, use_tqdm=True, **kw)
+            res = self.llm.chat([conv(p) for p in prompts], spar, use_tqdm=True, **kw)
             return [r.outputs[0].text for r in res]
         import requests
         from concurrent.futures import ThreadPoolExecutor
 
         def one(p):
-            body = {"model": self.a.model, "messages": conv(p), "temperature": 0, "max_tokens": self.max_tokens()}
+            body = {"model": self.a.model, "messages": conv(p), "temperature": 0, "max_tokens": self.max_tokens(),
+                    "response_format": {"type": "json_schema",
+                                        "json_schema": {"name": "field_answer", "schema": sch, "strict": True}}}
             ct = self.template_kwargs()
             if ct:
                 body["chat_template_kwargs"] = ct
@@ -280,8 +377,8 @@ class Asker:
                 body["reasoning_effort"] = {"low": "low", "high": "medium", "xhigh": "xhigh"}[self.a.reasoning]
             for t in range(4):
                 try:
-                    r = requests.post(self.a.api_base.rstrip("/") + "/chat/completions", json=body, timeout=300)
-                    return r.json()["choices"][0]["message"]["content"]
+                    r = requests.post(self.a.api_base.rstrip("/") + "/chat/completions", json=body, timeout=600)
+                    return r.json()["choices"][0]["message"]["content"] or ""
                 except Exception:
                     time.sleep(2 ** t)
             return ""
@@ -289,28 +386,36 @@ class Asker:
             return list(ex.map(one, prompts))
 
 
-def parse(text: str, classes):
-    """(class index or -1, confidence, reason)."""
-    low = {c.lower(): i for i, c in enumerate(classes)}
-    ans, conf, reason = None, 0.6, ""
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
-    text = text.split("</think>")[-1]
-    objs = re.findall(r"\{[^{}]*\}", text, re.S)
-    if objs:
-        try:
-            x = json.loads(objs[-1])
-            ans, reason = str(x.get("answer", "")), str(x.get("reason", ""))
-            conf = float(x.get("confidence", 0.6))
-        except Exception:
-            pass
-    if ans is None:
-        m = re.search(r'"answer"\s*:\s*"([^"]+)"', text or "")
-        ans = m.group(1) if m else ""
+FORM = ["history_pattern", "change_due", "satellite_signal", "other_evidence", "changed", "reason"]
+
+
+def parse(text: str, classes) -> dict:
+    """The filled form: class index (-1 if none), confidence (0.05..0.95) and the reasoning steps."""
+    low = {str(c).lower(): i for i, c in enumerate(classes)}
+    x = {}
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).split("</think>")[-1]
+    try:
+        x = json.loads(text)
+    except Exception:
+        objs = re.findall(r"\{.*\}", text, re.S)
+        for o in objs[::-1]:
+            try:
+                x = json.loads(o)
+                break
+            except Exception:
+                pass
+    ans = str(x.get("answer", ""))
     i = low.get(ans.strip().lower(), -1)
-    if i < 0:                                   # loose match: the longest option named in the answer
+    if i < 0 and ans:
         hits = [(len(c), j) for c, j in low.items() if c and c in ans.lower()]
         i = max(hits)[1] if hits else -1
-    return i, float(np.clip(conf if np.isfinite(conf) else 0.6, 0.05, 0.95)), reason
+    try:
+        conf = float(x.get("confidence", 0.6))
+    except Exception:
+        conf = 0.6
+    out = {"ans": i, "conf": float(np.clip(conf if np.isfinite(conf) else 0.6, 0.05, 0.95)), "ok": i >= 0}
+    out.update({k: str(x.get(k, "")) for k in FORM})
+    return out
 
 
 def llm_dist(ans, conf, C):
@@ -336,14 +441,14 @@ def main(argv=None):
     ap.add_argument("--max-hard", type=int, default=2000)
     ap.add_argument("--calib", type=int, default=300)
     ap.add_argument("--model", default="Qwen/Qwen3.8-27B")
-    ap.add_argument("--reasoning", default="off", choices=["off", "low", "high", "xhigh"],
+    ap.add_argument("--reasoning", default="low", choices=["off", "low", "high", "xhigh"],
                     help="thinking before answering (Qwen4 reasoning_effort; Qwen3 on unless off)")
     ap.add_argument("--backend", default="vllm", choices=["vllm", "openai", "rule"])
     ap.add_argument("--api-base", default="http://localhost:8000/v1")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--tp", type=int, default=2, help="GPUs for one model (vllm tensor parallel)")
     ap.add_argument("--max-len", type=int, default=4096)
-    ap.add_argument("--max-tokens", type=int, default=0, help="0: 200 without thinking, 4096 with")
+    ap.add_argument("--max-tokens", type=int, default=0, help="0: 600 without thinking, 4096 with")
     ap.add_argument("--report-only", action="store_true")
     a = ap.parse_args(argv)
     qd = a.out / "qwen"
@@ -389,19 +494,22 @@ def main(argv=None):
                     mask2[hold] = False
                     post2 = ly.cfg_proba(S, task, np.flatnonzero(mask2), s)[0] if len(hold) else post
                     cal = hold[np.argsort(post2[hold].max(1))[:a.calib]]
-                    p_h = [F.prompt(task, r, mask, yi, classes, post) for r in hard]
-                    p_c = [F.prompt(task, r, mask2, yi, classes, post2) for r in cal]
-                    texts = asker.ask(p_h + p_c)
+                    cp = d["copy"]
+                    sch = schema(classes)
+                    p_h = [F.prompt(task, r, mask, yi, classes, post, cp, F.changed_share(cp, mask, yi)) for r in hard]
+                    p_c = [F.prompt(task, r, mask2, yi, classes, post2, cp, F.changed_share(cp, mask2, yi))
+                           for r in cal]
+                    texts = asker.ask(p_h + p_c, sch)
                     parsed = [parse(t, classes) for t in texts]
-                    ans = np.array([x[0] for x in parsed], dtype=int)
-                    conf = np.array([x[1] for x in parsed])
+                    ans = np.array([x["ans"] for x in parsed], dtype=int)
+                    conf = np.array([x["conf"] for x in parsed])
                     Qh = llm_dist(ans[:len(hard)], conf[:len(hard)], C)
                     Qc = llm_dist(ans[len(hard):], conf[len(hard):], C)
                     acc_w = [np.mean((np.log(post2[cal]) + w * np.log(Qc)).argmax(1) == yi[cal]) if len(cal) else 0
                              for w in W_GRID]
                     w_best = W_GRID[int(np.argmax(acc_w))]
                     base = post.argmax(1)
-                    preds = {"COPY": np.where(d["copy"] >= 0, d["copy"], base), "CFG": base}
+                    preds = {"COPY": np.where(cp >= 0, cp, base), "CFG": base}
                     for nm, w in (("QW", w_best), ("Q1", 1.0)):
                         p = base.copy()
                         p[hard] = (np.log(post[hard]) + w * np.log(Qh)).argmax(1)
@@ -410,6 +518,25 @@ def main(argv=None):
                     ok = ans[:len(hard)] >= 0
                     p[hard[ok]] = ans[:len(hard)][ok]
                     preds["QA"] = p
+                    # every answer, with the facts it saw and the truth, for the reasoning analysis
+                    rr = np.concatenate([hard, cal])
+                    pp = np.concatenate([post[hard], post2[cal]]) if len(cal) else post[hard]
+                    lastc = cp[rr]
+                    A = pd.DataFrame({
+                        "pick": pname, "budget": b, "seed": s, "set": ["hard"] * len(hard) + ["calib"] * len(cal),
+                        "field": S["f"].id.iloc[rr].to_numpy(),
+                        "last": [None if c == -2 else str(F.last[task][r]) for c, r in zip(lastc, rr)],
+                        "years_same": F.run[task][rr],
+                        "sat_pct": F.change_pct[rr],
+                        "model_top": classes[pp.argmax(1)], "model_p": pp.max(1),
+                        "model_p_change": [1 - pp[i, c] if c >= 0 else np.nan for i, c in enumerate(lastc)],
+                        "qwen": [classes[i] if i >= 0 else None for i in ans], "qwen_conf": conf,
+                        **{f: [x[f] for x in parsed] for f in FORM},
+                        "true": classes[yi[rr]], "true_changed": d["changed"][rr], "has_last": lastc != -2,
+                        "combined": np.concatenate([preds["QW"][hard], (np.log(post2[cal]) + w_best * np.log(Qc))
+                                                    .argmax(1)]) if len(cal) else preds["QW"][hard]})
+                    A["combined"] = classes[A.combined.to_numpy()]
+                    A.to_parquet(qd / f"answers_{task}_{pname}_{b:g}_{s}.parquet", index=False)
                     row = {"pick": pname, "budget": b, "seed": s, "k": k, "n": n, "hard": len(hard), "w": w_best,
                            "parsed": float(np.mean(ans >= 0)) if len(ans) else np.nan,
                            "hard_changed": float(d["changed"][hard].mean()) if len(hard) else np.nan}
@@ -424,13 +551,62 @@ def main(argv=None):
                     pd.DataFrame(rows).to_csv(path, index=False)
                     if not examples:
                         for r, pr_, tx in list(zip(hard, p_h, texts))[:20]:
-                            examples.append(f"### field {S['f'].id.iloc[r]} (true: {classes[yi[r]]})\n\n```\n{pr_}\n```\n\n"
-                                            f"Answer: `{tx.strip()}`\n")
-                        (qd / f"examples_{task}.md").write_text(f"# Qwen examples: {task}\n\n" + "\n".join(examples))
+                            examples.append(f"### field {S['f'].id.iloc[r]} (true: {classes[yi[r]]}, last year: "
+                                            f"{F.last[task][r]})\n\n```\n{pr_}\n```\n\nAnswer:\n\n```json\n"
+                                            f"{tx.strip()}\n```\n")
+                        (qd / f"examples_{task}.md").write_text(f"# Qwen examples: {task}\n\nSystem prompt:\n\n"
+                                                                f"```\n{SYSTEM}\n```\n\n" + "\n".join(examples))
                     log(f"{task} {pname} {b:g}% seed {s}: {len(hard)} hard fields, w {w_best}; macro-F1 copy "
                         f"{row['f1_COPY']:.3f}, copy+F+G {row['f1_CFG']:.3f}, +Qwen {row['f1_QW']:.3f}; hard acc "
                         f"{row['hacc_CFG']:.2f} -> {row['hacc_QW']:.2f} (Qwen alone {row['hacc_QA']:.2f})")
     report(qd)
+
+
+def analysis(qd: Path) -> list:
+    """Does Qwen reason? Checks on the saved answers (hard fields only, fields with a last year)."""
+    L = ["# Does Qwen reason? (hard fields with a last year, all runs)", ""]
+    for task in ly.TASKS:
+        fs = sorted(qd.glob(f"answers_{task}_*.parquet"))
+        if not fs:
+            continue
+        A = pd.concat([pd.read_parquet(f) for f in fs])
+        A = A[(A.set == "hard") & A.has_last & A.qwen.notna()]
+        if A.empty:
+            continue
+        tc = A.true_changed.astype(bool)
+        qc = A.changed == "yes"
+        said_new = A.qwen != A["last"]
+        mc = A.model_p_change > 0.5
+        prec = lambda pr: float((pr & tc).sum() / max(pr.sum(), 1))
+        rec = lambda pr: float((pr & tc).sum() / max(tc.sum(), 1))
+        L += [f"## {task}", "", f"{len(A)} answers; {tc.mean():.1%} truly changed since last year.", "",
+              "| check | Qwen | statistical model |", "|---|---:|---:|",
+              f"| answer = last year's label | {np.mean(~said_new):.1%} | {np.mean(A.model_top == A['last']):.1%} |",
+              f"| says changed: share | {qc.mean():.1%} | {mc.mean():.1%} |",
+              f"| says changed: precision | {prec(qc):.2f} | {prec(mc):.2f} |",
+              f"| says changed: recall | {rec(qc):.2f} | {rec(mc):.2f} |",
+              f"| right label on truly changed fields | {np.mean(A.qwen[tc] == A.true[tc]):.2f} | "
+              f"{np.mean(A.model_top[tc] == A.true[tc]):.2f} |",
+              f"| right label on unchanged fields | {np.mean(A.qwen[~tc] == A.true[~tc]):.2f} | "
+              f"{np.mean(A.model_top[~tc] == A.true[~tc]):.2f} |",
+              f"| 'changed' agrees with its own answer | {np.mean(qc == said_new):.1%} | |", ""]
+        # grounded? the true change rate where Qwen states each piece of evidence
+        L += ["Is the stated evidence real? True change rate for each value Qwen gave:", "",
+              "| step | value | answers | truly changed |", "|---|---|---:|---:|"]
+        for col in ("change_due", "satellite_signal", "changed"):
+            for v, g in A.groupby(col):
+                L.append(f"| {col} | {v} | {len(g)} | {g.true_changed.mean():.1%} |")
+        # faithful? does the satellite step follow the satellite percentile it was given
+        s = A[np.isfinite(A.sat_pct)]
+        if len(s):
+            L += ["", "Does satellite_signal follow the satellite percentile it was given? Mean percentile:", ""]
+            L += [f"- {v}: {g.sat_pct.mean():.2f} ({len(g)})" for v, g in s.groupby("satellite_signal")]
+        ex = A[tc & (A.qwen == A.true)].head(8)
+        if len(ex):
+            L += ["", "Correctly predicted changes (Qwen's reasons):", ""]
+            L += [f"- {r['last']} -> {r.qwen} (model said {r.model_top}): {r.reason}" for _, r in ex.iterrows()]
+        L.append("")
+    return L
 
 
 MN = {"CFG": "Copy + F + G", "QW": "+ Qwen (w tuned)", "Q1": "+ Qwen (w 1)",
@@ -459,6 +635,7 @@ def report(qd: Path):
         L += [f"{task}: hard fields {d.hard.mean():.0f} per run, {d.hard_changed.mean():.1%} of them changed since last "
               f"year; answers parsed {d.parsed.mean():.1%}; w chosen: {', '.join(f'{w:g}' for w in sorted(d.w.unique()))}",
               ""]
+    L += analysis(qd)
     (qd / "qwen.md").write_text("\n".join(L) + "\n")
     print("\n".join(L))
 
