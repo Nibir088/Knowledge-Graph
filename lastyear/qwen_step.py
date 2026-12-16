@@ -433,7 +433,7 @@ def main(argv=None):
     report(qd)
 
 
-MN = {"COPY": "Copy last year", "CFG": "Copy + F + G", "QW": "+ Qwen (w tuned)", "Q1": "+ Qwen (w 1)",
+MN = {"CFG": "Copy + F + G", "QW": "+ Qwen (w tuned)", "Q1": "+ Qwen (w 1)",
       "QA": "Qwen alone on hard"}
 
 

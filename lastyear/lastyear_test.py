@@ -287,8 +287,8 @@ def report(a):
     st = pd.read_csv(a.out / "lastyear_stats.csv") if (a.out / "lastyear_stats.csv").exists() else None
     L = [f"# This year from last year: {a.year}", "",
          "No survey column of this year is an input. +last = last year's survey of the same field and how much its "
-         "AlphaEarth changed. Copy = last year's label. Full = over all fields (picked keep their label). Changed = "
-         "accuracy on the fields not picked whose label differs from last year (Copy gets 0 there). Mean over seeds.",
+         "AlphaEarth changed. Full = over all fields (picked keep their label). Changed = accuracy on the fields not "
+         "picked whose label differs from last year. Mean over seeds.",
          ""]
     if st is not None:
         L += ["| task | fields | with last year | label changed since last year | classes |", "|---|---:|---:|---:|---:|"]
@@ -301,11 +301,12 @@ def report(a):
             continue
         d = pd.concat([pd.read_csv(p) for p in parts], ignore_index=True)
         hm = d.groupby(["pick", "budget"]).mean(numeric_only=True)
+        shown = [m for m in MODELS if m != "COPY"]                       # copying last year is not reported
         for metric, title in (("f1", "full macro-F1"), ("acc", "full accuracy"), ("chacc", "accuracy on changed fields")):
-            L += [f"## {task}: {title}", "", "| pick | budget | " + " | ".join(MNAME[m] for m in MODELS) + " |",
-                  "|---|---:|" + "---:|" * len(MODELS)]
+            L += [f"## {task}: {title}", "", "| pick | budget | " + " | ".join(MNAME[m] for m in shown) + " |",
+                  "|---|---:|" + "---:|" * len(shown)]
             for (p, b), x in hm.iterrows():
-                v = [x.get(f"{metric}_{m}", np.nan) for m in MODELS]
+                v = [x.get(f"{metric}_{m}", np.nan) for m in shown]
                 best = np.nanmax(v)
                 L.append(f"| {p} | {b:g}% | " + " | ".join(f"**{u:.3f}**" if u == best else f"{u:.3f}" for u in v) + " |")
             L.append("")
