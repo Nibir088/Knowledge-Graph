@@ -1,4 +1,4 @@
-"""python lastyear/qwen_step.py --graph GRAPH --out FOLDER [--model Qwen/Qwen4-35B-A3B-FP8] [--reasoning off]
+"""python lastyear/qwen_step.py --graph GRAPH --out FOLDER [--model Qwen/Qwen3.8-27B] [--reasoning off]
        [--backend vllm]
        [--tasks irrigation crop fallow] [--picks random kmedoids] [--budgets 1 5 10] [--seeds 2]
        [--hard-share 10] [--max-hard 2000] [--calib 300] [--report-only]
@@ -29,7 +29,8 @@ Scores as lastyear_test.py (full macro-F1 and accuracy; accuracy on changed fiel
 hard fields.
 
 On Rivanna: lastyear/run_qwen.sbatch starts a vLLM server on one GPU and runs this script against it.
-Model: Qwen4-35B-A3B (FP8; 35B parameters, 3B active per token; needs one H100 / H200 and vLLM >= 0.36 nightly).
+Model: Qwen3.8-27B (Aug 2026, BF16, about 56 GB: two A100s of 40 or 80 GB, vLLM >= 0.17). Qwen4-35B-A3B also
+works (--model Qwen/Qwen4-35B-A3B-FP8) but needs an H100 / H200 and vLLM >= 0.36.
 --reasoning off (default) answers directly; low / high let Qwen think first (slower, more tokens). Answers are greedy
 (temperature 0) so a rerun gives the same answer.
 Backends: vllm (runs the model in this job, needs a GPU and `pip install vllm`), openai (a running OpenAI-compatible
@@ -185,7 +186,11 @@ class Facts:
         top = np.argsort(-post[r])[:3]
         est = ", ".join(f"{classes[c]} {post[r, c]:.2f}" for c in top)
         opts = "; ".join(classes)
-        return (f"Field facts ({self.year}):\n"
+        return (f"Question: what is {TASK_Q[task]} ({self.year})? Most fields keep last year's state; say a change only "
+                f"if the facts point to one.\nOptions: {opts}\n"
+                'Reply with JSON only: {"answer": "<one option exactly>", "confidence": <0 to 1>, '
+                '"reason": "<one sentence>"}\n\n'
+                f"Field facts ({self.year}):\n"
                 f"- Size and place: {self.place[r]}\n"
                 f"- History:\n" + "\n".join(h) + "\n"
                 f"- Satellite picture change since last year: {chg}.\n"
@@ -193,11 +198,7 @@ class Facts:
                 f"- Linked fields already surveyed this year (same water right, source, canal, touching or nearby): "
                 f"{counts(lp)}.\n"
                 f"- Touching fields last year: {counts(tl)}.\n"
-                f"- A statistical model's estimate: {est}.\n\n"
-                f"Question: what is {TASK_Q[task]} ({self.year})? Most fields keep last year's state; say a change only "
-                f"if the facts point to one.\nOptions: {opts}\n"
-                'Reply with JSON only: {"answer": "<one option exactly>", "confidence": <0 to 1>, '
-                '"reason": "<one sentence>"}')
+                f"- A statistical model's estimate: {est}.")
 
 
 # ---------------------------------------------------------------- the model
@@ -267,6 +268,8 @@ class Asker:
             ct = self.template_kwargs()
             if ct:
                 body["chat_template_kwargs"] = ct
+            if "qwen3" in self.a.model.lower() and self.a.reasoning != "off":
+                body["reasoning_effort"] = {"low": "low", "high": "medium", "xhigh": "xhigh"}[self.a.reasoning]
             for t in range(4):
                 try:
                     r = requests.post(self.a.api_base.rstrip("/") + "/chat/completions", json=body, timeout=300)
@@ -324,13 +327,13 @@ def main(argv=None):
     ap.add_argument("--hard-share", type=float, default=10)
     ap.add_argument("--max-hard", type=int, default=2000)
     ap.add_argument("--calib", type=int, default=300)
-    ap.add_argument("--model", default="Qwen/Qwen4-35B-A3B-FP8")
+    ap.add_argument("--model", default="Qwen/Qwen3.8-27B")
     ap.add_argument("--reasoning", default="off", choices=["off", "low", "high", "xhigh"],
                     help="thinking before answering (Qwen4 reasoning_effort; Qwen3 on unless off)")
     ap.add_argument("--backend", default="vllm", choices=["vllm", "openai", "rule"])
     ap.add_argument("--api-base", default="http://localhost:8000/v1")
     ap.add_argument("--workers", type=int, default=16)
-    ap.add_argument("--tp", type=int, default=1, help="GPUs for one model (vllm tensor parallel)")
+    ap.add_argument("--tp", type=int, default=2, help="GPUs for one model (vllm tensor parallel)")
     ap.add_argument("--max-len", type=int, default=4096)
     ap.add_argument("--max-tokens", type=int, default=0, help="0: 200 without thinking, 4096 with")
     ap.add_argument("--report-only", action="store_true")

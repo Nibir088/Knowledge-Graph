@@ -43,24 +43,24 @@ model; the weight is chosen on picked fields treated as unknown. Reports full ma
 changed fields and on hard fields: Copy, Copy + F + G, + Qwen, Qwen alone. Examples (prompt, answer, true label) in
 `qwen/examples_<task>.md`.
 
-Model: **Qwen4-35B-A3B** (FP8; 35B parameters, 3B active per token). It needs **one H100 or H200** (not A100) and
-vLLM >= 0.36 (nightly for now). Thinking is off by default (`--reasoning off`); `--reasoning low` or `high` lets it
-think first (slower).
+Model: **Qwen3.8-27B** (August 2026, about 56 GB in BF16), split over **two A100s** (40 or 80 GB), with a standard
+vLLM release. Qwen4-35B-A3B also works (`Qwen/Qwen4-35B-A3B-FP8` as the first argument) but needs an H100 / H200
+and vLLM nightly. Thinking is off by default (`--reasoning off`); `--reasoning low` or `high` lets it think first
+(slower).
 
 Once, on the login node (a separate environment for vLLM so the main one is not changed):
 
 ```
 pip install --user uv
 uv venv .venv-llm
-uv pip install --python .venv-llm/bin/python -U vllm tiktoken --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
+uv pip install --python .venv-llm/bin/python -U vllm --torch-backend=auto
 ```
 
-Then (default model Qwen/Qwen4-35B-A3B-FP8 on one H200; another model as the first argument):
+Then:
 
 ```
 sbatch -A YOUR_ALLOCATION lastyear/run_qwen.sbatch
-sbatch -A YOUR_ALLOCATION --gres=gpu:h100:1 lastyear/run_qwen.sbatch
-sbatch -A YOUR_ALLOCATION lastyear/run_qwen.sbatch Qwen/Qwen4-35B-A3B-FP8 --reasoning low --tasks crop
+sbatch -A YOUR_ALLOCATION lastyear/run_qwen.sbatch Qwen/Qwen3.8-27B --reasoning low --tasks crop
 python lastyear/qwen_step.py --graph graph_UT_state --out graph_UT_state/lastyear --report-only
 ```
 
