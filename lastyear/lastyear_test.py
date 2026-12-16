@@ -138,6 +138,72 @@ def change_pick(km_pick, X, ae_change, has_last, k, seed):
     return np.concatenate([top, rest[sub]])
 
 
+def prepare(graph: Path, year: int, out: Path, tasks, map_k=10, min_class=20, minor_share=10, log=print):
+    """Pool, last year, inputs, links and per-task labels: everything a run needs (no picks yet)."""
+    t0 = time.time()
+    f = load_pool(graph, year, out)
+    n = len(f)
+    L = last_year(graph, f, year, out)
+    Xnow, Xlast = inputs(f, L)
+    has = L.has_last.to_numpy()
+    log(f"pool {n} fields, with last year {has.mean():.1%}; inputs now {Xnow.shape[1]}, last {Xlast.shape[1]}; "
+        f"{time.time() - t0:.0f} s")
+    ti, tj = touching(graph, f.id)
+    links = region_links(np.arange(n), n, ti, tj, groups(graph, f.id))
+    lat0 = np.deg2rad(f.lat.mean())
+    Pm = np.c_[f.lon * 111.32 * np.cos(lat0), f.lat * 110.57]
+    Inb, _ = knn(Pm - Pm.mean(0), Pm - Pm.mean(0), map_k, np.arange(n))
+    ops = ops_for(links, LINKS, Inb, n)
+    log(f"graph ready, {time.time() - t0:.0f} s")
+    T = {}
+    for task in tasks:
+        y = pd.Series(task_label(f, task))
+        yl = pd.Series(task_label(L.fillna({"Description": "", "IRR_Method": ""}), task))
+        classes = np.unique(y)
+        yi = np.searchsorted(classes, y.to_numpy())
+        idx = {c: i for i, c in enumerate(classes)}
+        copy = np.array([idx.get(v, -1) for v in yl])
+        copy[~has] = -2                                              # filled per run with F + G last
+        cnt = np.bincount(yi, minlength=len(classes))
+        keep = set(np.flatnonzero(cnt >= min_class))
+        minor = set(np.flatnonzero(cnt / n * 100 < minor_share)) & keep
+        changed = has & (copy != yi)
+        T[task] = dict(yi=yi, copy=copy, keep=keep, minor=minor, changed=changed, C=len(classes), classes=classes)
+        log(f"{task}: {len(classes)} classes ({len(keep)} scored); changed since last year: "
+            f"{changed[has].mean():.1%} of fields with last year")
+    return dict(f=f, L=L, n=n, Xnow=Xnow, Xlast=Xlast, has=has, links=links, Inb=Inb, ops=ops, T=T)
+
+
+def make_pick(S, pname, k, seed):
+    km = get_pick("kmedoids")
+    if pname == "change":
+        return change_pick(km, S["Xlast"], S["L"].ae_change.to_numpy(), S["has"], k, seed)
+    return np.asarray(get_pick(pname)({"X": S["Xlast"]}, k, seed))
+
+
+def cfg_proba(S, task, sel, seed):
+    """Copy + F + G: posterior over the task's classes for every field (rows sum to 1), and F + G +last alone."""
+    d, n, has, k = S["T"][task], S["n"], S["has"], len(sel)
+    yi = d["yi"]
+    seen, P = common.train_proba(S["Xlast"], yi, sel, seed)
+    ys = np.searchsorted(seen, yi[sel])
+    PG = np.exp(lg(P) + lg(g_model(P, S["links"], LINKS, S["Inb"], sel, ys, seed)))
+    PG /= PG.sum(1, keepdims=True)
+    Pfull = np.repeat(PG.mean(1, keepdims=True), d["C"], 1)        # classes not in the pick: neutral
+    Pfull[:, seen] = PG
+    hs = has[sel]
+    e = max(float(np.mean(d["copy"][sel][hs] != yi[sel][hs])) if hs.any() else 0.5, 1 / (k + 1))
+    prior = np.full((n, d["C"]), e / max(d["C"] - 1, 1))
+    ok = d["copy"] >= 0
+    prior[np.flatnonzero(ok), d["copy"][ok]] = 1 - e
+    prior[~has] = 1.0 / d["C"]
+    post = np.log(Pfull) + np.log(prior)
+    post = np.exp(post - post.max(1, keepdims=True))
+    fg = np.zeros((n, d["C"]))
+    fg[:, seen] = PG
+    return post / post.sum(1, keepdims=True), fg
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--graph", required=True, type=Path)
@@ -159,45 +225,15 @@ def main(argv=None):
         return report(a)
 
     t0 = time.time()
-    f = load_pool(a.graph, a.year, a.out)
-    n = len(f)
-    L = last_year(a.graph, f, a.year, a.out)
-    Xnow, Xlast = inputs(f, L)
-    has = L.has_last.to_numpy()
-    print(f"pool {n} fields, with last year {has.mean():.1%}; inputs now {Xnow.shape[1]}, last {Xlast.shape[1]}; "
-          f"{time.time() - t0:.0f} s", flush=True)
-
-    ti, tj = touching(a.graph, f.id)
-    links = region_links(np.arange(n), n, ti, tj, groups(a.graph, f.id))
-    lat0 = np.deg2rad(f.lat.mean())
-    Pm = np.c_[f.lon * 111.32 * np.cos(lat0), f.lat * 110.57]
-    Inb, _ = knn(Pm - Pm.mean(0), Pm - Pm.mean(0), a.map_k, np.arange(n))
-    ops = ops_for(links, LINKS, Inb, n)
-    print(f"graph ready, {time.time() - t0:.0f} s", flush=True)
-
-    T = {}
-    for task in a.tasks:
-        y = pd.Series(task_label(f, task))
-        yl = pd.Series(task_label(L.fillna({"Description": "", "IRR_Method": ""}), task))
-        classes = np.unique(y)
-        yi = np.searchsorted(classes, y.to_numpy())
-        idx = {c: i for i, c in enumerate(classes)}
-        copy = np.array([idx.get(v, -1) for v in yl])
-        copy[~has] = -2                                              # filled per run with F + G last
-        cnt = np.bincount(yi, minlength=len(classes))
-        keep = set(np.flatnonzero(cnt >= a.min_class_fields))
-        minor = set(np.flatnonzero(cnt / n * 100 < a.minor_share)) & keep
-        changed = has & (copy != yi)
-        T[task] = dict(yi=yi, copy=copy, keep=keep, minor=minor, changed=changed, C=len(classes))
-        print(f"{task}: {len(classes)} classes ({len(keep)} scored); changed since last year: "
-              f"{changed[has].mean():.1%} of fields with last year", flush=True)
+    S = prepare(a.graph, a.year, a.out, a.tasks, a.map_k, a.min_class_fields, a.minor_share,
+                log=lambda m: print(m, flush=True))
+    f, L, n, Xnow, Xlast, has = S["f"], S["L"], S["n"], S["Xnow"], S["Xlast"], S["has"]
+    links, Inb, ops, T = S["links"], S["Inb"], S["ops"], S["T"]
     stats = pd.DataFrame([{"task": t, "n": n, "with_last": has.mean(), "changed": T[t]["changed"][has].mean(),
                            "classes": T[t]["C"]} for t in a.tasks])
     stats.to_csv(a.out / "lastyear_stats.csv", index=False)
 
-    km = get_pick("kmedoids")
     for pname in a.picks:
-        pick = get_pick(pname) if pname != "change" else None
         paths = {t: a.out / f"lastyear_{t}_{pname}.csv" for t in a.tasks}
         outs, done = {}, None
         for t, p in paths.items():
@@ -210,10 +246,7 @@ def main(argv=None):
                 continue
             k = max(1, round(b / 100 * n))
             for s in range(a.seeds):
-                if pname == "change":
-                    sel = change_pick(km, Xlast, L.ae_change.to_numpy(), has, k, s)
-                else:
-                    sel = np.asarray(pick({"X": Xlast}, k, s))
+                sel = make_pick(S, pname, k, s)
                 rest = np.ones(n, bool)
                 rest[sel] = False
                 for task in a.tasks:
@@ -231,19 +264,7 @@ def main(argv=None):
                     cp = d["copy"].copy()
                     cp[cp == -2] = preds["FG_last"][cp == -2]
                     preds["COPY"] = cp
-                    seen, P = common.train_proba(Xlast, yi, sel, s)
-                    ys = np.searchsorted(seen, yi[sel])
-                    PG = np.exp(lg(P) + lg(g_model(P, links, LINKS, Inb, sel, ys, s)))
-                    PG /= PG.sum(1, keepdims=True)
-                    Pfull = np.repeat(PG.mean(1, keepdims=True), d["C"], 1)   # classes not in the pick: neutral
-                    Pfull[:, seen] = PG
-                    hs = has[sel]
-                    e = max(float(np.mean(d["copy"][sel][hs] != yi[sel][hs])) if hs.any() else 0.5, 1 / (k + 1))
-                    prior = np.full((n, d["C"]), e / max(d["C"] - 1, 1))
-                    ok = d["copy"] >= 0
-                    prior[np.flatnonzero(ok), d["copy"][ok]] = 1 - e
-                    prior[~has] = 1.0 / d["C"]
-                    preds["CFG"] = (np.log(Pfull) + np.log(prior)).argmax(1)
+                    preds["CFG"] = cfg_proba(S, task, sel, s)[0].argmax(1)
                     ch = d["changed"] & rest
                     for m, p in preds.items():
                         full = p.copy()

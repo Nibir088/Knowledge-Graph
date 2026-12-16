@@ -31,3 +31,31 @@ python lastyear/lastyear_test.py --graph graph_UT_state --out graph_UT_state/las
 Options: `--year 2023`, `--tasks irrigation crop fallow`, `--picks random kmedoids change`, `--seeds 5`,
 `--budgets 1 2 3 4 5 7 10 15 20 25 30`. Outputs: `lastyear_<task>_<pick>.csv` (resumes by budget),
 `lastyear_stats.csv`, `lastyear.md`.
+
+## Qwen reasoning over the knowledge graph
+
+`qwen_step.py`: for the fields where Copy + F + G is least sure (the hard 10%, at most 2,000 per run), it writes the
+field's facts from the knowledge graph as text and asks Qwen for this year's label with a confidence and a one-line
+reason. The facts: last 3 years (crop, irrigation, land use), size and county, satellite change, water rights and
+sources, catchment, this year's labels of the picked fields linked to it, last year's labels of touching fields, and
+the model's estimate. Nothing from this year's survey except the picked labels. Qwen's answer is combined with the
+model; the weight is chosen on picked fields treated as unknown. Reports full macro-F1, accuracy, accuracy on
+changed fields and on hard fields: Copy, Copy + F + G, + Qwen, Qwen alone. Examples (prompt, answer, true label) in
+`qwen/examples_<task>.md`.
+
+Once, on the login node (a separate environment for vLLM so the main one is not changed):
+
+```
+python3 -m venv .venv-llm
+.venv-llm/bin/pip install vllm
+```
+
+Then (one A100 or similar; default model Qwen/Qwen2.5-7B-Instruct, another one as the first argument):
+
+```
+sbatch -A YOUR_ALLOCATION lastyear/run_qwen.sbatch
+sbatch -A YOUR_ALLOCATION lastyear/run_qwen.sbatch Qwen/Qwen2.5-7B-Instruct --tasks crop --budgets 1 5
+python lastyear/qwen_step.py --graph graph_UT_state --out graph_UT_state/lastyear --report-only
+```
+
+Test without a model: `--backend rule` (answers the model's estimate).
