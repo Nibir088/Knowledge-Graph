@@ -1,4 +1,5 @@
-"""python lastyear/qwen_step.py --graph GRAPH --out FOLDER [--model Qwen/Qwen2.5-7B-Instruct] [--backend vllm]
+"""python lastyear/qwen_step.py --graph GRAPH --out FOLDER [--model Qwen/Qwen4-35B-A3B-FP8] [--reasoning off]
+       [--backend vllm]
        [--tasks irrigation crop fallow] [--picks random kmedoids] [--budgets 1 5 10] [--seeds 2]
        [--hard-share 10] [--max-hard 2000] [--calib 300] [--report-only]
 
@@ -28,6 +29,9 @@ Scores as lastyear_test.py (full macro-F1 and accuracy; accuracy on changed fiel
 hard fields.
 
 On Rivanna: lastyear/run_qwen.sbatch starts a vLLM server on one GPU and runs this script against it.
+Model: Qwen4-35B-A3B (FP8; 35B parameters, 3B active per token; needs one H100 / H200 and vLLM >= 0.36 nightly).
+--reasoning off (default) answers directly; low / high let Qwen think first (slower, more tokens). Answers are greedy
+(temperature 0) so a rerun gives the same answer.
 Backends: vllm (runs the model in this job, needs a GPU and `pip install vllm`), openai (a running OpenAI-compatible
 server, e.g. `vllm serve MODEL`, at --api-base), rule (no model: answers the model's estimate; only to test the
 pipeline). Answers are cached in FOLDER/qwen/cache.jsonl by model and prompt, so a stopped job does not ask again.
@@ -211,7 +215,19 @@ class Asker:
         self.llm = None
 
     def key(self, prompt):
-        return hashlib.sha1((self.a.model + "\n" + prompt).encode()).hexdigest()
+        return hashlib.sha1((self.a.model + "\n" + self.a.reasoning + "\n" + prompt).encode()).hexdigest()
+
+    def template_kwargs(self):
+        """Thinking control: Qwen4 takes reasoning_effort (off, low, high, xhigh); Qwen3 / 3.x take enable_thinking."""
+        m = self.a.model.lower()
+        if "qwen4" in m:
+            return {"reasoning_effort": self.a.reasoning}
+        if "qwen3" in m:
+            return {"enable_thinking": self.a.reasoning != "off"}
+        return {}
+
+    def max_tokens(self):
+        return self.a.max_tokens or (200 if self.a.reasoning == "off" else 4096)
 
     def ask(self, prompts):
         keys = [self.key(p) for p in prompts]
@@ -237,18 +253,20 @@ class Asker:
             if self.llm is None:
                 from vllm import LLM, SamplingParams
                 self.llm = LLM(model=self.a.model, max_model_len=self.a.max_len, gpu_memory_utilization=0.9,
-                               tensor_parallel_size=self.a.tp)
-                self.sp = SamplingParams(temperature=0.0, max_tokens=self.a.max_tokens)
-            kw = {"chat_template_kwargs": {"enable_thinking": False}} if "qwen3" in self.a.model.lower() else {}
+                               tensor_parallel_size=self.a.tp, trust_remote_code=True)
+                self.sp = SamplingParams(temperature=0.0, max_tokens=self.max_tokens())
+            ct = self.template_kwargs()
+            kw = {"chat_template_kwargs": ct} if ct else {}
             res = self.llm.chat([conv(p) for p in prompts], self.sp, use_tqdm=True, **kw)
             return [r.outputs[0].text for r in res]
         import requests
         from concurrent.futures import ThreadPoolExecutor
 
         def one(p):
-            body = {"model": self.a.model, "messages": conv(p), "temperature": 0, "max_tokens": self.a.max_tokens}
-            if "qwen3" in self.a.model.lower():
-                body["chat_template_kwargs"] = {"enable_thinking": False}
+            body = {"model": self.a.model, "messages": conv(p), "temperature": 0, "max_tokens": self.max_tokens()}
+            ct = self.template_kwargs()
+            if ct:
+                body["chat_template_kwargs"] = ct
             for t in range(4):
                 try:
                     r = requests.post(self.a.api_base.rstrip("/") + "/chat/completions", json=body, timeout=300)
@@ -264,10 +282,12 @@ def parse(text: str, classes):
     """(class index or -1, confidence, reason)."""
     low = {c.lower(): i for i, c in enumerate(classes)}
     ans, conf, reason = None, 0.6, ""
-    m = re.search(r"\{.*\}", text or "", re.S)
-    if m:
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    text = text.split("</think>")[-1]
+    objs = re.findall(r"\{[^{}]*\}", text, re.S)
+    if objs:
         try:
-            x = json.loads(m.group(0))
+            x = json.loads(objs[-1])
             ans, reason = str(x.get("answer", "")), str(x.get("reason", ""))
             conf = float(x.get("confidence", 0.6))
         except Exception:
@@ -304,13 +324,15 @@ def main(argv=None):
     ap.add_argument("--hard-share", type=float, default=10)
     ap.add_argument("--max-hard", type=int, default=2000)
     ap.add_argument("--calib", type=int, default=300)
-    ap.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct")
+    ap.add_argument("--model", default="Qwen/Qwen4-35B-A3B-FP8")
+    ap.add_argument("--reasoning", default="off", choices=["off", "low", "high", "xhigh"],
+                    help="thinking before answering (Qwen4 reasoning_effort; Qwen3 on unless off)")
     ap.add_argument("--backend", default="vllm", choices=["vllm", "openai", "rule"])
     ap.add_argument("--api-base", default="http://localhost:8000/v1")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--tp", type=int, default=1, help="GPUs for one model (vllm tensor parallel)")
     ap.add_argument("--max-len", type=int, default=4096)
-    ap.add_argument("--max-tokens", type=int, default=160)
+    ap.add_argument("--max-tokens", type=int, default=0, help="0: 200 without thinking, 4096 with")
     ap.add_argument("--report-only", action="store_true")
     a = ap.parse_args(argv)
     qd = a.out / "qwen"
