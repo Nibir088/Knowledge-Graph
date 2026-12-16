@@ -43,10 +43,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
+
+# With a model server (openai) or no model (rule), the GPU belongs to the server: keep this script's own work
+# (nearest fields, the classifier) on the CPU, before torch is imported.
+_argv = sys.argv[1:]
+_backend = _argv[_argv.index("--backend") + 1] if "--backend" in _argv[:-1] else "vllm"
+if _backend != "vllm":
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
