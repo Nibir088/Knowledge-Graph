@@ -1,0 +1,735 @@
+"""python lastyear/agent_step.py --graph GRAPH --out FOLDER [--model Qwen/Qwen3.8-27B] [--backend openai]
+       [--tasks crop] [--picks random] [--budgets 1] [--seeds 1] [--max-hard 500] [--calib 300]
+       [--max-calls 6] [--tools ...] [--tag NAME] [--report-only]
+
+Agent version of qwen_step.py: Qwen collects evidence with tools on the knowledge graph, the orchestrator decides.
+Same setting (last year allowed; nothing from this year's survey except the picked labels), same pool, picks,
+statistical model (Copy + F + G) and hard fields (the --max-hard fields not picked that the model is least sure about).
+Satellite: AlphaEarth only.
+
+1 Evidence collector (Qwen). Per field it gets a card (task, options, last year's label, years in a row) and calls
+  tools one at a time (each at most once, at most --max-calls), choosing with a JSON action form the server
+  enforces: {"thought", "tool"}. Every tool result gets an id (e1, e2, ...). Then it fills the answer form, citing
+  ids: history_pattern, change_due (+ ids), satellite_signal (+ ids), other_evidence, changed, p_changed,
+  if_changed_top3 (most likely new labels if it changed), answer, confidence, reason.
+  Tools (this year's labels only of picked fields):
+    history      every year back: crop, irrigation, land use; years in a row unchanged
+    transitions  how fields with the same last-year label (and the same run of years) changed in the graph's past
+                 years, and what the picked fields with that last-year label are now
+    satellite    AlphaEarth change since last year: level and percentile among fields
+    look_alike   the 10 picked fields whose AlphaEarth picture this year is closest: their label now and last year
+    neighbours   picked linked fields (touching, same water group, 10 nearest): label now, changed and to what;
+                 touching fields last year
+    water        water rights, priority, sources, flow, canal delivery area
+    place        acres, county, catchment elevation, rain, temperature
+    model        the statistical model's top 5 and its probability that the field changed
+2 Orchestrator (no LLM) decides in two steps, both fitted on calibration fields (half the picked fields held out,
+  model refit on the other half, the --calib least sure ones run through the agent exactly like hard fields):
+    did it change?  logistic regression on Qwen's changed and p_changed (split by faithful or not), the model's
+                    change probability and the satellite percentile
+    to what?        log P(model, last year's label removed) + a log P(past transitions) + b log P(Qwen's top 3),
+                    a and b from a small grid
+    P(last year's label) = 1 - P(change); P(c) = P(change) P(c | changed); a threshold t on the change is tuned too.
+  Faithful = every cited id was received, and satellite_signal agrees with the satellite result (or is unknown if
+  the tool was not called).
+Compared on the same hard fields: the model, one-shot Qwen (qwen_step.py, from its cache when it was run with the same
+settings), the agent's own answer, and the agent + orchestrator.
+Outputs in FOLDER/agent[_TAG]: agent_<task>.csv, conv_<task>_<pick>_<budget>_<seed>.jsonl (every conversation),
+answers_<task>_*.parquet, examples_<task>.md, agent.md (scores, change detection, new label, tool use, faithfulness).
+--tools drops tools for an ablation (use with --tag). Action turns answer without thinking (--act-reasoning off);
+the final form uses --reasoning (low). Answers cached in FOLDER/agent[_TAG]/cache.jsonl.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+_argv = sys.argv[1:]
+if "--backend" not in _argv[:-1] or _argv[_argv.index("--backend") + 1] != "vllm":
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""    # the GPU belongs to the model server
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import numpy as np
+import pandas as pd
+
+import lastyear_test as ly
+import qwen_step as qs
+from fg_network import scores
+
+VERSION = "agent-v1"
+TOOLS = {
+    "history": "every year back: crop, irrigation, land use; years in a row unchanged",
+    "transitions": "how fields with the same last-year label changed in past years, and what picked fields with "
+                   "that last-year label are now",
+    "satellite": "how much the field's satellite picture (AlphaEarth) changed since last year",
+    "look_alike": "the 10 surveyed fields whose satellite picture this year looks most like this field",
+    "neighbours": "surveyed fields linked to it (touching, same water, nearby): label now and changes",
+    "water": "water rights, priority year, sources, flow, canal delivery area",
+    "place": "acres, county, catchment elevation, rain, temperature",
+    "model": "a statistical model's top 5 labels and its probability that the field changed",
+}
+SYSTEM = (
+    "You are an agronomist who knows Utah farming, crop rotations, water rights and irrigation. You decide one farm "
+    "field's state this year from evidence in a knowledge graph. You collect the evidence yourself with tools, one "
+    "call at a time, choosing what is most useful next; stop when you have enough. Then fill the answer form: base "
+    "every step on the evidence you received (cite its ids, e.g. e1) and on your agronomic knowledge. Do not claim "
+    "evidence you did not receive. Reply only with JSON.")
+IDS = [f"e{i}" for i in range(1, 10)]
+
+
+def action_schema(tools):
+    return {"type": "object", "additionalProperties": False,
+            "properties": {"thought": {"type": "string", "maxLength": 300},
+                           "tool": {"type": "string", "enum": list(tools) + ["answer"]}},
+            "required": ["thought", "tool"]}
+
+
+def final_schema(classes):
+    cl = [str(c) for c in classes]
+    ids = {"type": "array", "items": {"type": "string", "enum": IDS}, "maxItems": 6}
+    return {"type": "object", "additionalProperties": False,
+            "properties": {
+                "history_pattern": {"type": "string"},
+                "change_due": {"type": "string", "enum": ["yes", "no", "unclear"]},
+                "change_due_evidence": ids,
+                "satellite_signal": {"type": "string", "enum": ["change", "no change", "unknown"]},
+                "satellite_evidence": ids,
+                "other_evidence": {"type": "string"},
+                "changed": {"type": "string", "enum": ["yes", "no"]},
+                "p_changed": {"type": "number", "minimum": 0, "maximum": 1},
+                "if_changed_top3": {"type": "array", "items": {"type": "string", "enum": cl}, "minItems": 1,
+                                    "maxItems": 3},
+                "answer": {"type": "string", "enum": cl},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                "reason": {"type": "string"}},
+            "required": ["history_pattern", "change_due", "change_due_evidence", "satellite_signal",
+                         "satellite_evidence", "other_evidence", "changed", "p_changed", "if_changed_top3", "answer",
+                         "confidence", "reason"]}
+
+
+# ---------------------------------------------------------------- tools over the knowledge graph
+class Tools:
+    """Tool results for one task and one view of the picked labels (mask)."""
+
+    def __init__(self, F: qs.Facts, S, task, mask, post):
+        d = S["T"][task]
+        self.F, self.S, self.task, self.mask, self.post = F, S, task, mask, post
+        self.yi, self.classes, self.copy = d["yi"], d["classes"], d["copy"]
+        self.picked = np.flatnonzero(mask)
+        X = S["Xnow"][self.picked]
+        self.Xp = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
+        self.trans = Transitions(F.seq[task], F.last[task], mask, self.yi, self.classes)
+
+    def last(self, r):
+        return self.F.last[self.task][r]
+
+    def run(self, tool, r):
+        return getattr(self, "t_" + tool)(r)
+
+    def t_history(self, r):
+        F, out = self.F, []
+        for dd, H in enumerate(F.hist, 1):
+            c = H.crop.iloc[r]
+            out.append({"year": F.year - dd} | ({"record": "none"} if pd.isna(c) else
+                       {"crop": c, "irrigation": H.method.iloc[r], "land_use": H.lu.iloc[r]}))
+        return {"history": out, f"years_in_a_row_with_last_years_{self.task}": int(F.run[self.task][r])}
+
+    def t_transitions(self, r):
+        return self.trans.facts(self.last(r), int(self.F.run[self.task][r]))
+
+    def t_satellite(self, r):
+        p = self.F.change_pct[r]
+        if not np.isfinite(p):
+            return {"level": "no picture last year"}
+        return {"level": "large" if p > 0.9 else "moderate" if p > 0.6 else "small",
+                "percentile_among_fields": round(float(p), 2)}
+
+    def t_look_alike(self, r):
+        x = self.S["Xnow"][r]
+        sim = self.Xp @ (x / (np.linalg.norm(x) + 1e-9))
+        top = [j for j in self.picked[np.argsort(-sim)] if j != r][:10]
+        return {f"{self.task}_now": qs.tally([str(self.classes[self.yi[j]]) for j in top]),
+                f"{self.task}_last_year": qs.tally([self.last(j) for j in top if self.last(j) is not None]),
+                "similarity_range": [round(float(np.sort(sim)[-min(10, len(sim))]), 2), round(float(sim.max()), 2)]}
+
+    def t_neighbours(self, r):
+        F, task, classes, yi = self.F, self.task, self.classes, self.yi
+        linked = set(F.T[r].indices) | set((F.M[r] @ F.M.T).indices) | set(F.K[r].indices)
+        linked.discard(r)
+        lk = [j for j in linked if self.mask[j]]
+        chg = [str(classes[yi[j]]) for j in lk if self.last(j) is not None and self.last(j) != classes[yi[j]]]
+        tj = F.T[r].indices
+        return {"surveyed_linked_fields": {"count": len(lk), f"{task}_now": qs.tally([str(classes[yi[j]]) for j in lk]),
+                                           "changed_since_last_year": len(chg), "changed_to": qs.tally(chg)},
+                "touching_fields": {"count": int(len(tj)),
+                                    f"{task}_last_year": qs.tally([self.last(j) for j in tj
+                                                                   if self.last(j) is not None]),
+                                    "changed_the_year_before": int(sum(1 for j in tj
+                                                                       if F.prev_change[task][j] is True))}}
+
+    def t_water(self, r):
+        return self.F.water[r]
+
+    def t_place(self, r):
+        return self.F.place[r]
+
+    def t_model(self, r):
+        p, c = self.post[r], self.copy[r]
+        top = np.argsort(-p)[:5]
+        return {"top_5": {str(self.classes[i]): round(float(p[i]), 2) for i in top},
+                "probability_changed": round(float(1 - p[c]), 2) if c >= 0 else 1.0 if c == -1 else None}
+
+
+class Transitions:
+    """Past changes in the graph: label one year -> the next, for every field and every pair of past years."""
+
+    def __init__(self, seq, last, mask, yi, classes):
+        n, D = seq.shape
+        R = np.zeros((n, D), int)                 # run length looking back from each column
+        for j in range(D - 1, -1, -1):
+            v = seq[:, j]
+            ok = np.array([x is not None for x in v])
+            R[:, j] = ok
+            if j + 1 < D:
+                same = ok & (v == seq[:, j + 1])
+                R[same, j] = R[same, j + 1] + 1
+        rows = []
+        for o in range(D - 1):
+            fr, to = seq[:, o + 1], seq[:, o]
+            ok = np.array([a is not None and b is not None for a, b in zip(fr, to)])
+            rows.append(pd.DataFrame({"fr": fr[ok], "to": to[ok], "run": np.minimum(R[ok, o + 1], 5)}))
+        P = pd.concat(rows) if rows else pd.DataFrame(columns=["fr", "to", "run"])
+        self.all = P.groupby(["fr", "to"]).size()
+        self.byrun = P.groupby(["fr", "run", "to"]).size()
+        pk = np.flatnonzero(mask)
+        self.now = pd.DataFrame({"fr": last[pk], "to": classes[yi[pk]]}).dropna().groupby(["fr", "to"]).size()
+
+    @staticmethod
+    def _dist(s, key):
+        try:
+            x = s.loc[key]
+        except KeyError:
+            return None
+        x = x.sort_values(ascending=False)
+        n = int(x.sum())
+        stay = int(x.get(key if not isinstance(key, tuple) else key[0], 0))
+        return {"fields": n, "share_changed": round(1 - stay / n, 2),
+                "next_label_shares": {str(k): round(v / n, 2) for k, v in x.head(6).items()}}
+
+    def facts(self, lab, run):
+        if lab is None:
+            return {"last_year": "no record"}
+        out = {"last_year_label": lab,
+               "past_years_all_fields_with_this_label": self._dist(self.all, lab),
+               f"past_years_fields_with_this_label_{min(run, 5)}_years_in_a_row": self._dist(self.byrun,
+                                                                                          (lab, min(run, 5))),
+               "surveyed_fields_this_year_with_this_label_last_year": self._dist(self.now, lab)}
+        return out
+
+    def vector(self, lab, run, classes):
+        """P(next label) over this year's classes from past changes (smoothed), for the orchestrator."""
+        v = np.full(len(classes), 0.5)
+        if lab is not None:
+            for s, key in ((self.byrun, (lab, min(run, 5))), (self.all, lab)):
+                try:
+                    x = s.loc[key]
+                except KeyError:
+                    continue
+                if x.sum() >= 20:
+                    idx = {str(c): i for i, c in enumerate(classes)}
+                    for k, c in x.items():
+                        if str(k) in idx:
+                            v[idx[str(k)]] += c
+                    break
+        return v / v.sum()
+
+
+# ---------------------------------------------------------------- the model server
+class Chat:
+    def __init__(self, a, cache: Path):
+        self.a, self.path = a, cache
+        self.cache = {}
+        if cache.exists():
+            for line in cache.read_text().splitlines():
+                try:
+                    x = json.loads(line)
+                    self.cache[x["key"]] = x["text"]
+                except Exception:
+                    pass
+
+    def kwargs(self, reasoning):
+        m = self.a.model.lower()
+        if "qwen4" in m:
+            return {"chat_template_kwargs": {"reasoning_effort": reasoning}}
+        if "qwen3" in m:
+            out = {"chat_template_kwargs": {"enable_thinking": reasoning != "off"}}
+            if reasoning != "off":
+                out["reasoning_effort"] = {"low": "low", "high": "medium", "xhigh": "xhigh"}[reasoning]
+            return out
+        return {}
+
+    def ask(self, convs, schemas, reasoning, max_tokens):
+        keys = [hashlib.sha1("\n".join([VERSION, self.a.model, reasoning, json.dumps(s), json.dumps(c)]).encode())
+                .hexdigest() for c, s in zip(convs, schemas)]
+        if self.a.backend == "rule":
+            return [rule_reply(c, s) for c, s in zip(convs, schemas)]
+        todo = [i for i, k in enumerate(keys) if k not in self.cache]
+        if todo:
+            import requests
+            from concurrent.futures import ThreadPoolExecutor
+
+            def one(i):
+                body = {"model": self.a.model, "messages": convs[i], "temperature": 0, "max_tokens": max_tokens,
+                        "response_format": {"type": "json_schema",
+                                            "json_schema": {"name": "form", "schema": schemas[i], "strict": True}}}
+                body.update(self.kwargs(reasoning))
+                for t in range(4):
+                    try:
+                        r = requests.post(self.a.api_base.rstrip("/") + "/chat/completions", json=body, timeout=900)
+                        return r.json()["choices"][0]["message"]["content"] or ""
+                    except Exception:
+                        time.sleep(2 ** t)
+                return ""
+            with ThreadPoolExecutor(self.a.workers) as ex:
+                texts = list(ex.map(one, todo))
+            with self.path.open("a") as fh:
+                for i, t in zip(todo, texts):
+                    self.cache[keys[i]] = t
+                    fh.write(json.dumps({"key": keys[i], "text": t}) + "\n")
+        return [self.cache[k] for k in keys]
+
+
+RULE_ORDER = ["model", "history", "transitions", "satellite", "look_alike", "neighbours", "water", "place"]
+
+
+def rule_reply(conv, schema):
+    """No model (pipeline test): calls tools in a fixed order, answers from the statistical model's estimate."""
+    allowed = schema["properties"].get("tool", {}).get("enum")
+    if allowed is not None:
+        nxt = [t for t in RULE_ORDER if t in allowed]
+        return json.dumps({"thought": "next tool", "tool": nxt[0] if nxt else "answer"})
+    text = "\n".join(m["content"] for m in conv if m["role"] == "user")
+    m = re.search(r"(e\d) = model result: (\{.*\})", text)
+    last = re.search(r"Last year's [^:]*: (.*?)(?: \(|\n)", text)
+    last = last.group(1) if last else ""
+    opts = schema["properties"]["answer"]["enum"]
+    top, pc, eid = [opts[0]], 0.5, []
+    if m:
+        x = json.loads(m.group(2))
+        top = list(x["top_5"]) or top
+        pc = x["probability_changed"] if x["probability_changed"] is not None else 0.5
+        eid = [m.group(1)]
+    alt = [c for c in top if c != last][:3] or [opts[0]]
+    ch = pc > 0.5 or last not in opts
+    return json.dumps({"history_pattern": "", "change_due": "unclear", "change_due_evidence": [],
+                       "satellite_signal": "unknown", "satellite_evidence": [], "other_evidence": "",
+                       "changed": "yes" if ch else "no", "p_changed": pc, "if_changed_top3": alt,
+                       "answer": alt[0] if ch else last, "confidence": 0.6, "reason": "model estimate (test)",
+                       "_cite": eid})
+
+
+def parse_json(text):
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).split("</think>")[-1]
+    try:
+        return json.loads(text)
+    except Exception:
+        for o in re.findall(r"\{.*\}", text, re.S)[::-1]:
+            try:
+                return json.loads(o)
+            except Exception:
+                pass
+    return {}
+
+
+# ---------------------------------------------------------------- the agent loop
+def card(task, year, classes, lab, run, tools, max_calls):
+    thing = qs.TASK_THING[task]
+    last = f"Last year's {thing}: " + ("no record" if lab is None else f"{lab} ({run} years in a row)")
+    tl = "\n".join(f"- {t}: {TOOLS[t]}" for t in tools)
+    return (f"Task: decide this field's {thing} in {year}: did it change since last year, and what is it now?\n"
+            f"Options: {'; '.join(map(str, classes))}\n{last}\n\n"
+            f"Tools (each at most once, at most {max_calls} calls):\n{tl}\n\n"
+            "Reply with the next tool to call, or \"answer\" when you have enough evidence.")
+
+
+FINAL_ASK = ("Now fill the answer form. Cite the ids (e1, e2, ...) of the evidence each step relies on. "
+             "if_changed_top3: the most likely labels if the field changed (not last year's label).")
+
+
+def run_agent(chat, a, jobs, classes, log):
+    """jobs: list of (row, Tools, card text). Runs every conversation in lock step; returns per job a dict."""
+    tools = [t for t in TOOLS if t in a.tools]
+    st = [{"conv": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": c}], "used": [],
+           "thoughts": [], "done": False} for _, _, c in jobs]
+    for turn in range(a.max_calls):
+        act = [i for i, s in enumerate(st) if not s["done"]]
+        if not act:
+            break
+        schemas = [action_schema([t for t in tools if t not in st[i]["used"]]) for i in act]
+        texts = chat.ask([st[i]["conv"] for i in act], schemas, a.act_reasoning, 300)
+        for i, tx in zip(act, texts):
+            x = parse_json(tx)
+            x = x if isinstance(x, dict) else {}
+            tool = x.get("tool", "answer")
+            s = st[i]
+            s["conv"].append({"role": "assistant", "content": tx.strip() or json.dumps({"tool": "answer"})})
+            s["thoughts"].append(str(x.get("thought", "")))
+            if tool not in tools or tool in s["used"]:
+                s["done"] = True
+                continue
+            r, T, _ = jobs[i]
+            s["used"].append(tool)
+            res = json.dumps(T.run(tool, r), default=str, separators=(",", ":"))
+            s["conv"].append({"role": "user", "content": f"e{len(s['used'])} = {tool} result: {res}"})
+        log(f"  turn {turn + 1}: {len(act)} conversations")
+    sch = final_schema(classes)
+    for s in st:
+        s["conv"].append({"role": "user", "content": FINAL_ASK})
+    texts = chat.ask([s["conv"] for s in st], [sch] * len(st), a.reasoning,
+                     a.max_tokens or (600 if a.reasoning == "off" else 4096))
+    for s, tx in zip(st, texts):
+        s["conv"].append({"role": "assistant", "content": tx})
+        x = parse_json(tx)
+        s["form"] = x if isinstance(x, dict) else {}
+    return st
+
+
+def faithful(form, used, sat):
+    """Every cited id was received; satellite_signal agrees with the satellite result (unknown if not called)."""
+    ids = set(form.get("change_due_evidence", []) or []) | set(form.get("satellite_evidence", []) or [])
+    ok_ids = all(re.fullmatch(r"e\d", i) and int(i[1:]) <= len(used) for i in ids)
+    sig = form.get("satellite_signal", "unknown")
+    if "satellite" not in used:
+        ok_sat = sig == "unknown"
+    elif not np.isfinite(sat):
+        ok_sat = sig == "unknown"
+    else:
+        ok_sat = (sig == "change" and sat >= 0.6) or (sig == "no change" and sat <= 0.9) or sig == "unknown"
+    return bool(ok_ids and ok_sat)
+
+
+# ---------------------------------------------------------------- the orchestrator
+def logistic(X, y, l2=1.0, iters=2000, lr=0.5):
+    Xb = np.c_[np.ones(len(X)), X]
+    w = np.zeros(Xb.shape[1])
+    for _ in range(iters):
+        p = 1 / (1 + np.exp(-Xb @ w))
+        g = Xb.T @ (p - y) / len(y) + l2 * np.r_[0, w[1:]] / len(y)
+        w -= lr * g
+    return w
+
+
+def change_features(D):
+    q = (D.q_changed == "yes").astype(float).to_numpy()
+    qp = D.q_p.fillna(0.5).to_numpy()
+    fa = D.faithful.astype(float).to_numpy()
+    return np.c_[q * fa, q * (1 - fa), qp * fa, D.model_pc.fillna(0.5), D.sat_pct.fillna(0.5)]
+
+
+class Orchestrator:
+    """Two steps fitted on calibration fields: did it change (logistic), to what (log-linear, grid)."""
+    GRID = [0.0, 0.5, 1.0, 2.0]
+    TGRID = [0.5, 0.75, 1.0, 1.5, 2.0]
+
+    def fit(self, D, P, TR, Q3, copy, y):
+        ok = copy >= 0
+        X, ch = change_features(D), (copy != y)
+        self.w = logistic(X[ok], ch[ok].astype(float)) if ok.sum() >= 20 and 0 < ch[ok].mean() < 1 else None
+        best, self.ab = -1, (0.0, 0.0)
+        idx = np.flatnonzero(ch)
+        for a_ in self.GRID:
+            for b_ in self.GRID:
+                acc = np.mean(self.step2(P, TR, Q3, copy, a_, b_)[idx].argmax(1) == y[idx]) if len(idx) else 0
+                if acc > best:
+                    best, self.ab = acc, (a_, b_)
+        best, self.t = -1, 1.0
+        for t in self.TGRID:
+            acc = np.mean(self.predict(D, P, TR, Q3, copy, t) == y)
+            if acc > best:
+                best, self.t = acc, t
+        return self
+
+    def p_change(self, D, copy):
+        if self.w is None:
+            pc = D.model_pc.fillna(0.5).to_numpy()
+        else:
+            pc = 1 / (1 + np.exp(-np.c_[np.ones(len(D)), change_features(D)] @ self.w))
+        return np.where(copy >= 0, pc, 1.0)
+
+    @staticmethod
+    def step2(P, TR, Q3, copy, a_, b_):
+        s = np.log(P + 1e-9) + a_ * np.log(TR) + b_ * np.log(Q3)
+        r = np.flatnonzero(copy >= 0)
+        s[r, copy[r]] = -np.inf
+        s = np.exp(s - s.max(1, keepdims=True))
+        return s / s.sum(1, keepdims=True)
+
+    def predict(self, D, P, TR, Q3, copy, t=None):
+        t = self.t if t is None else t
+        pc = self.p_change(D, copy)
+        P2 = self.step2(P, TR, Q3, copy, *self.ab)
+        out = P2.argmax(1)
+        keep = (copy >= 0) & ((1 - pc) * t > pc * P2.max(1))
+        out[keep] = copy[keep]
+        return out
+
+
+def num(v):
+    try:
+        v = float(v)
+        return v if np.isfinite(v) else np.nan
+    except Exception:
+        return np.nan
+
+
+def top3_dist(forms, classes, C):
+    idx = {str(c): i for i, c in enumerate(classes)}
+    Q = np.full((len(forms), C), 0.02)
+    for r, f in enumerate(forms):
+        for c, w in zip(f.get("if_changed_top3", []) or [], (0.6, 0.25, 0.15)):
+            if str(c) in idx:
+                Q[r, idx[str(c)]] += w
+    return Q / Q.sum(1, keepdims=True)
+
+
+# ---------------------------------------------------------------- run
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--graph", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--year", type=int, default=2023)
+    ap.add_argument("--tasks", nargs="+", default=["crop"], choices=ly.TASKS)
+    ap.add_argument("--picks", nargs="+", default=["random"], choices=["random", "kmedoids", "change"])
+    ap.add_argument("--budgets", type=float, nargs="+", default=[1])
+    ap.add_argument("--seeds", type=int, default=1)
+    ap.add_argument("--max-hard", type=int, default=500)
+    ap.add_argument("--calib", type=int, default=300)
+    ap.add_argument("--max-calls", type=int, default=6)
+    ap.add_argument("--tools", nargs="+", default=list(TOOLS), choices=list(TOOLS))
+    ap.add_argument("--tag", default="")
+    ap.add_argument("--no-oneshot", action="store_true", help="skip one-shot Qwen (qwen_step.py) on the same fields")
+    ap.add_argument("--model", default="Qwen/Qwen3.8-27B")
+    ap.add_argument("--reasoning", default="low", choices=["off", "low", "high", "xhigh"])
+    ap.add_argument("--act-reasoning", default="off", choices=["off", "low", "high", "xhigh"])
+    ap.add_argument("--backend", default="openai", choices=["openai", "rule"])
+    ap.add_argument("--api-base", default="http://localhost:8000/v1")
+    ap.add_argument("--workers", type=int, default=64)
+    ap.add_argument("--max-tokens", type=int, default=0)
+    ap.add_argument("--report-only", action="store_true")
+    a = ap.parse_args(argv)
+    ad = a.out / ("agent" + (f"_{a.tag}" if a.tag else ""))
+    ad.mkdir(parents=True, exist_ok=True)
+    if a.report_only:
+        return report(ad)
+
+    t0 = time.time()
+    log = lambda m: print(f"{m}  ({time.time() - t0:.0f} s)", flush=True)
+    S = ly.prepare(a.graph, a.year, a.out, a.tasks, log=log)
+    F = qs.Facts(S, a.graph, a.year, a.tasks)
+    log("facts ready")
+    chat = Chat(a, ad / "cache.jsonl")
+    one = None if a.no_oneshot else qs.Asker(SimpleNamespace(model=a.model, reasoning=a.reasoning,
+                                                             backend=a.backend, api_base=a.api_base,
+                                                             workers=a.workers, max_tokens=0, max_len=8192, tp=1),
+                                             a.out / "qwen" / "cache.jsonl")
+    n = S["n"]
+    for task in a.tasks:
+        d = S["T"][task]
+        yi, classes, C, cp = d["yi"], d["classes"], d["C"], d["copy"]
+        path = ad / f"agent_{task}.csv"
+        old = pd.read_csv(path) if path.exists() else pd.DataFrame()
+        rows = old.to_dict("records")
+        done = set(zip(old.pick, old.budget, old.seed)) if len(old) else set()
+        for pname in a.picks:
+            for b in a.budgets:
+                k = max(1, round(b / 100 * n))
+                for s in range(a.seeds):
+                    if (pname, b, s) in done:
+                        continue
+                    sel = ly.make_pick(S, pname, k, s)
+                    mask = np.zeros(n, bool)
+                    mask[sel] = True
+                    post, _ = ly.cfg_proba(S, task, sel, s)
+                    unsure = np.where(mask, -1, 1 - post.max(1))
+                    hard = np.argsort(-unsure)[:a.max_hard]
+                    hard = hard[unsure[hard] >= 0]
+                    rng = np.random.default_rng(s)
+                    hold = rng.choice(sel, min(len(sel) // 2, 3 * a.calib), replace=False)
+                    mask2 = mask.copy()
+                    mask2[hold] = False
+                    post2 = ly.cfg_proba(S, task, np.flatnonzero(mask2), s)[0]
+                    cal = hold[np.argsort(post2[hold].max(1))[:a.calib]]
+                    T1, T2 = Tools(F, S, task, mask, post), Tools(F, S, task, mask2, post2)
+                    mk = lambda r, T: card(task, a.year, classes, T.last(r), int(F.run[task][r]),
+                                           [t for t in TOOLS if t in a.tools], a.max_calls)
+                    jobs = [(r, T1, mk(r, T1)) for r in hard] + [(r, T2, mk(r, T2)) for r in cal]
+                    log(f"{task} {pname} {b:g}% seed {s}: agent on {len(hard)} hard + {len(cal)} calibration fields")
+                    st = run_agent(chat, a, jobs, classes, log)
+                    rr = np.concatenate([hard, cal])
+                    PP = np.concatenate([post[hard], post2[cal]])
+                    idx = {str(c): i for i, c in enumerate(classes)}
+                    forms = [x["form"] for x in st]
+                    D = pd.DataFrame({
+                        "set": ["hard"] * len(hard) + ["calib"] * len(cal),
+                        "field": S["f"].id.iloc[rr].to_numpy(),
+                        "last": [F.last[task][r] for r in rr], "last_idx": cp[rr],
+                        "years_same": F.run[task][rr], "sat_pct": F.change_pct[rr],
+                        "model_top": classes[PP.argmax(1)],
+                        "model_pc": [1 - PP[i, c] if c >= 0 else np.nan for i, c in enumerate(cp[rr])],
+                        "tools": [",".join(x["used"]) for x in st], "n_calls": [len(x["used"]) for x in st],
+                        "q_changed": [f.get("changed") for f in forms],
+                        "q_p": [num(f.get("p_changed")) for f in forms],
+                        "q_answer": [f.get("answer") for f in forms],
+                        "q_top3": [",".join(map(str, f.get("if_changed_top3", []) or [])) for f in forms],
+                        **{k_: [str(f.get(k_, "")) for f in forms] for k_ in
+                           ("history_pattern", "change_due", "satellite_signal", "other_evidence", "reason",
+                            "change_due_evidence", "satellite_evidence")},
+                        "faithful": [faithful(f, x["used"], F.change_pct[r]) for f, x, r in zip(forms, st, rr)],
+                        "parsed": [str(f.get("answer")) in idx for f in forms],
+                        "true": classes[yi[rr]], "true_changed": d["changed"][rr]})
+                    TR = np.stack([T1.trans.vector(F.last[task][r], int(F.run[task][r]), classes) for r in rr])
+                    Q3 = top3_dist(forms, classes, C)
+                    h, c_ = np.arange(len(hard)), np.arange(len(hard), len(rr))
+                    orch = Orchestrator().fit(D.iloc[c_].reset_index(drop=True), PP[c_], TR[c_], Q3[c_], cp[cal],
+                                              yi[cal])
+                    D["orchestrator"] = classes[np.r_[orch.predict(D.iloc[h].reset_index(drop=True), PP[h], TR[h],
+                                                                   Q3[h], cp[hard]),
+                                                      orch.predict(D.iloc[c_].reset_index(drop=True), PP[c_], TR[c_],
+                                                                   Q3[c_], cp[cal])]]
+                    D["p_change"] = np.r_[orch.p_change(D.iloc[h].reset_index(drop=True), cp[hard]),
+                                          orch.p_change(D.iloc[c_].reset_index(drop=True), cp[cal])]
+                    # one-shot Qwen on the same hard fields (cache of qwen_step.py when run with the same settings)
+                    if one is not None and len(hard):
+                        share = qs.Facts.changed_share(cp, mask, yi)
+                        texts = one.ask([F.prompt(task, r, mask, yi, classes, post, cp, share) for r in hard],
+                                        qs.schema(classes))
+                        op = [qs.parse(t_, classes) for t_ in texts]
+                        D["oneshot"] = [classes[x["ans"]] if x["ans"] >= 0 else None for x in op] + [None] * len(cal)
+                        D["oneshot_changed"] = [x["changed"] for x in op] + [None] * len(cal)
+                    D.to_parquet(ad / f"answers_{task}_{pname}_{b:g}_{s}.parquet", index=False)
+                    with (ad / f"conv_{task}_{pname}_{b:g}_{s}.jsonl").open("w") as fh:
+                        for x, r in zip(st, rr):
+                            fh.write(json.dumps({"field": S["f"].id.iloc[r], "true": str(classes[yi[r]]),
+                                                 "conv": x["conv"]}) + "\n")
+                    # scores: only the hard fields get a new answer
+                    base = post.argmax(1)
+                    Hd = D.iloc[h]
+                    as_idx = lambda col: np.array([idx.get(str(v), -1) for v in Hd[col]])
+                    preds = {"CFG": base}
+                    for nm, col in (("ONE", "oneshot"), ("AGQ", "q_answer"), ("AG2", "orchestrator")):
+                        if col not in Hd:
+                            continue
+                        p, v = base.copy(), as_idx(col)
+                        p[hard[v >= 0]] = v[v >= 0]
+                        preds[nm] = p
+                    row = {"pick": pname, "budget": b, "seed": s, "k": k, "n": n, "hard": len(hard),
+                           "calls": float(Hd.n_calls.mean()), "faithful": float(Hd.faithful.mean()),
+                           "parsed": float(Hd.parsed.mean()), "hard_changed": float(Hd.true_changed.mean()),
+                           "a": orch.ab[0], "b": orch.ab[1], "t": orch.t}
+                    ch = d["changed"] & ~mask
+                    for m, p in preds.items():
+                        full = p.copy()
+                        full[sel] = yi[sel]
+                        row[f"f1_{m}"], row[f"minor_{m}"], row[f"acc_{m}"] = scores(yi, full, d["keep"], d["minor"])
+                        row[f"chacc_{m}"] = float(np.mean(p[ch] == yi[ch])) if ch.any() else np.nan
+                        row[f"hacc_{m}"] = float(np.mean(p[hard] == yi[hard])) if len(hard) else np.nan
+                    rows.append(row)
+                    pd.DataFrame(rows).to_csv(path, index=False)
+                    ex = [f"### field {S['f'].id.iloc[r]} (true: {classes[yi[r]]}, last year: {F.last[task][r]}, "
+                          f"orchestrator: {D.orchestrator.iloc[i]})\n\n"
+                          + "\n\n".join(f"**{m['role']}**\n\n```\n{m['content']}\n```" for m in x["conv"][1:])
+                          for i, (x, r) in enumerate(zip(st[:15], rr[:15]))]
+                    (ad / f"examples_{task}.md").write_text(f"# Agent examples: {task}\n\nSystem:\n\n```\n{SYSTEM}\n```\n\n"
+                                                            + "\n\n".join(ex) + "\n")
+                    log(f"{task} {pname} {b:g}% seed {s}: hard acc model {row['hacc_CFG']:.3f}"
+                        + (f", one-shot {row['hacc_ONE']:.3f}" if "hacc_ONE" in row else "")
+                        + f", agent {row['hacc_AGQ']:.3f}, agent + orchestrator {row['hacc_AG2']:.3f}; "
+                          f"{row['calls']:.1f} calls, faithful {row['faithful']:.0%}")
+    report(ad)
+
+
+MN = {"CFG": "Model (Copy + F + G)", "ONE": "One-shot Qwen", "AGQ": "Agent (Qwen's answer)",
+      "AG2": "Agent + orchestrator"}
+
+
+def report(ad: Path):
+    L = ["# Agent: Qwen collects evidence, the orchestrator decides", "",
+         "Only the hard fields (not picked, the model least sure) get a new answer; the rest keep the model's. "
+         "Mean over seeds.", ""]
+    for task in ly.TASKS:
+        p = ad / f"agent_{task}.csv"
+        if not p.exists():
+            continue
+        d = pd.read_csv(p)
+        ms = [m for m in MN if f"f1_{m}" in d]
+        hm = d.groupby(["pick", "budget"]).mean(numeric_only=True)
+        for metric, title in (("hacc", "accuracy on hard fields"), ("f1", "full macro-F1"), ("acc", "full accuracy"),
+                              ("chacc", "accuracy on changed fields")):
+            L += [f"## {task}: {title}", "", "| pick | budget | " + " | ".join(MN[m] for m in ms) + " |",
+                  "|---|---:|" + "---:|" * len(ms)]
+            for (pk, b), x in hm.iterrows():
+                v = [x.get(f"{metric}_{m}", np.nan) for m in ms]
+                best = np.nanmax(v)
+                L.append(f"| {pk} | {b:g}% | " + " | ".join(f"**{u:.3f}**" if u == best else f"{u:.3f}" for u in v)
+                         + " |")
+            L.append("")
+        L += [f"{task}: {d.hard.mean():.0f} hard fields per run ({d.hard_changed.mean():.1%} changed); "
+              f"{d.calls.mean():.1f} tool calls per field; faithful {d.faithful.mean():.0%}; parsed "
+              f"{d.parsed.mean():.0%}", ""]
+        fs = sorted(ad.glob(f"answers_{task}_*.parquet"))
+        if fs:
+            L += analysis(pd.concat([pd.read_parquet(f) for f in fs]), task)
+    (ad / "agent.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+
+
+def analysis(A, task):
+    A = A[(A.set == "hard") & (A.last_idx >= 0)]
+    if A.empty:
+        return []
+    tc = A.true_changed.astype(bool).to_numpy()
+    who = {"Model": (A.model_pc > 0.5, A.model_top), "Agent (Qwen)": (A.q_changed == "yes", A.q_answer),
+           "Agent + orchestrator": (A.orchestrator != A["last"], A.orchestrator)}
+    if "oneshot" in A:
+        who = {"Model": who["Model"], "One-shot Qwen": (A.oneshot_changed == "yes", A.oneshot)} | \
+              {k: v for k, v in who.items() if k != "Model"}
+    L = [f"### {task}: step 1 (did it change?) and step 2 (to what?), hard fields with a last year", "",
+         "| who | says changed | precision | recall | right on changed | right on unchanged |",
+         "|---|---:|---:|---:|---:|---:|"]
+    for nm, (pr, ans) in who.items():
+        pr = np.asarray(pr, bool)
+        ans = np.asarray(ans, dtype=object)
+        L.append(f"| {nm} | {pr.mean():.0%} | {(pr & tc).sum() / max(pr.sum(), 1):.2f} | "
+                 f"{(pr & tc).sum() / max(tc.sum(), 1):.2f} | {np.mean(ans[tc] == A.true.to_numpy()[tc]):.2f} | "
+                 f"{np.mean(ans[~tc] == A.true.to_numpy()[~tc]):.2f} |")
+    L += ["", "Tool use (share of fields that called it, and how often the orchestrator was right then):", "",
+          "| tool | called | right when called | right when not |", "|---|---:|---:|---:|"]
+    right = (A.orchestrator == A.true).to_numpy()
+    for t in TOOLS:
+        u = A.tools.str.split(",").apply(lambda x: t in x).to_numpy()
+        L.append(f"| {t} | {u.mean():.0%} | {right[u].mean() if u.any() else np.nan:.2f} | "
+                 f"{right[~u].mean() if (~u).any() else np.nan:.2f} |")
+    first = A.tools.str.split(",").str[0].value_counts(normalize=True).head(4)
+    L += ["", "First tool called: " + ", ".join(f"{k} {v:.0%}" for k, v in first.items()), "",
+          f"Faithful answers: {A.faithful.mean():.0%}. Qwen's 'changed' true change rate: faithful "
+          f"{A[A.faithful & (A.q_changed == 'yes')].true_changed.mean():.0%}, not faithful "
+          f"{A[~A.faithful & (A.q_changed == 'yes')].true_changed.mean():.0%}.", ""]
+    ex = A[tc & (A.orchestrator == A.true)].head(6)
+    if len(ex):
+        L += ["Correct changes (Qwen's reason, tools used):", ""]
+        L += [f"- {r['last']} -> {r.true} [{r.tools}]: {r.reason}" for _, r in ex.iterrows()]
+        L.append("")
+    return L
+
+
+if __name__ == "__main__":
+    main()

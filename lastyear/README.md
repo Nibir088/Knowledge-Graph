@@ -71,3 +71,27 @@ python lastyear/qwen_step.py --graph graph_UT_state --out graph_UT_state/lastyea
 ```
 
 Test without a model: `--backend rule` (answers the model's estimate).
+
+## Agent: Qwen collects evidence, the orchestrator decides
+
+`agent_step.py` (design in `AGENT_DESIGN.md`). For each hard field (default 500), Qwen gets a short card (task,
+options, last year's label) and calls tools on the knowledge graph one at a time (at most 6): `history`,
+`transitions` (how fields with the same last-year label changed in the graph's past years), `satellite`
+(AlphaEarth change), `look_alike` (picked fields with the most similar AlphaEarth picture this year), `neighbours`,
+`water`, `place`, `model`. Each result gets an id; Qwen then fills an answer form citing the ids. Tool choice
+and the form are JSON schemas the server enforces; tool turns run without thinking, the final form with
+`--reasoning low`.
+
+The orchestrator (no LLM) decides in two steps, fitted on held-out picked fields run through the agent the same
+way: (1) did it change? (Qwen's answer split by faithful or not, the model's change probability, satellite
+percentile); (2) to what? (model + past transitions + Qwen's top 3). An answer is faithful when every cited id was
+received and its satellite claim matches the satellite result.
+
+`agent.md` compares, on the same hard fields: the model, one-shot Qwen (`qwen_step.py`, reused from its cache), the
+agent's own answer, and agent + orchestrator; then change detection (precision, recall), the new label on changed
+fields, tool use and faithfulness. Every conversation is saved (`conv_*.jsonl`). `--tools` and `--tag` run an
+ablation (e.g. without `transitions`).
+
+```
+python lastyear/agent_step.py --graph graph_UT_state --out graph_UT_state/lastyear --tasks crop --picks random --budgets 1 --seeds 1
+```
