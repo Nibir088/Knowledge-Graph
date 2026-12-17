@@ -88,7 +88,7 @@ IDS = [f"e{i}" for i in range(1, 10)]
 
 def action_schema(tools):
     return {"type": "object", "additionalProperties": False,
-            "properties": {"thought": {"type": "string", "maxLength": 300},
+            "properties": {"thought": {"type": "string"},
                            "tool": {"type": "string", "enum": list(tools) + ["answer"]}},
             "required": ["thought", "tool"]}
 
@@ -292,20 +292,33 @@ class Chat:
                         "response_format": {"type": "json_schema",
                                             "json_schema": {"name": "form", "schema": schemas[i], "strict": True}}}
                 body.update(self.kwargs(reasoning))
+                err = ""
                 for t in range(4):
                     try:
                         r = requests.post(self.a.api_base.rstrip("/") + "/chat/completions", json=body, timeout=900)
-                        return r.json()["choices"][0]["message"]["content"] or ""
-                    except Exception:
-                        time.sleep(2 ** t)
-                return ""
+                        if r.status_code != 200:
+                            err = f"HTTP {r.status_code}: {r.text[:300]}"
+                        else:
+                            return r.json()["choices"][0]["message"]["content"] or "", ""
+                    except Exception as e:
+                        err = f"{type(e).__name__}: {str(e)[:300]}"
+                    time.sleep(2 ** t)
+                return "", err
             with ThreadPoolExecutor(self.a.workers) as ex:
-                texts = list(ex.map(one, todo))
+                res = list(ex.map(one, todo))
+            errs = [e for t, e in res if not t]
+            if errs:
+                print(f"  {len(errs)} of {len(todo)} requests got no answer; first error: {errs[0] or 'empty reply'}",
+                      flush=True)
+                if len(errs) == len(todo):
+                    raise SystemExit("No answer from the model server at " + self.a.api_base + ": is it running? "
+                                     "Check: curl -s " + self.a.api_base + "/models")
             with self.path.open("a") as fh:
-                for i, t in zip(todo, texts):
-                    self.cache[keys[i]] = t
-                    fh.write(json.dumps({"key": keys[i], "text": t}) + "\n")
-        return [self.cache[k] for k in keys]
+                for i, (t, e) in zip(todo, res):
+                    if t:                              # empty answers are not cached, so a rerun asks again
+                        self.cache[keys[i]] = t
+                        fh.write(json.dumps({"key": keys[i], "text": t}) + "\n")
+        return [self.cache.get(k, "") for k in keys]
 
 
 RULE_ORDER = ["model", "history", "transitions", "satellite", "look_alike", "neighbours", "water", "place"]
@@ -531,6 +544,13 @@ def main(argv=None):
     if a.report_only:
         return report(ad)
 
+    if a.backend == "openai":                  # stop early if the server is not up
+        import requests
+        try:
+            requests.get(a.api_base.rstrip("/") + "/models", timeout=10).raise_for_status()
+        except Exception as e:
+            raise SystemExit(f"Model server not reachable at {a.api_base} ({type(e).__name__}). Start it and wait until "
+                             f"curl -s {a.api_base}/models prints the model.")
     t0 = time.time()
     log = lambda m: print(f"{m}  ({time.time() - t0:.0f} s)", flush=True)
     S = ly.prepare(a.graph, a.year, a.out, a.tasks, log=log)
