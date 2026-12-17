@@ -283,6 +283,8 @@ class Chat:
         if self.a.backend == "rule":
             return [rule_reply(c, s) for c, s in zip(convs, schemas)]
         todo = [i for i, k in enumerate(keys) if k not in self.cache]
+        if todo and self.a.offline:
+            raise SystemExit(f"--offline: {len(todo)} of {len(keys)} answers are not in the cache; run with the server")
         if todo:
             import requests
             from concurrent.futures import ThreadPoolExecutor
@@ -496,6 +498,50 @@ class Orchestrator:
         return out
 
 
+class Decider:
+    """Orchestrator v2. Step 1: did it change? Logistic regression on the change evidence (as v1), with the threshold
+    chosen on calibration fields for the accuracy of the final answer. Step 2: to what? Qwen's own answer (the agent
+    is best at this), else its first other label in if_changed_top3, else the model's top label."""
+    GRID = np.round(np.arange(0.05, 0.96, 0.05), 2)
+
+    @staticmethod
+    def new_label(D, classes):
+        idx = {str(c): i for i, c in enumerate(classes)}
+        out = np.full(len(D), -1)
+        for r, (last, qa, q3, mt) in enumerate(zip(D["last"], D.q_answer, D.q_top3, D.model_top)):
+            for c in [qa] + str(q3 or "").split(",") + [mt]:
+                if str(c) in idx and str(c) != str(last):
+                    out[r] = idx[str(c)]
+                    break
+        return out
+
+    def fit(self, D, copy, y, classes):
+        ok = copy >= 0
+        X, ch = change_features(D), (copy != y)
+        self.w = logistic(X[ok], ch[ok].astype(float)) if ok.sum() >= 20 and 0 < ch[ok].mean() < 1 else None
+        best, self.th = -1, 0.5
+        for th in self.GRID:
+            acc = np.mean(self.predict(D, copy, classes, th) == y)
+            if acc > best:
+                best, self.th = acc, float(th)
+        return self
+
+    def p_change(self, D, copy):
+        if self.w is None:
+            pc = D.model_pc.fillna(0.5).to_numpy()
+        else:
+            pc = 1 / (1 + np.exp(-np.c_[np.ones(len(D)), change_features(D)] @ self.w))
+        return np.where(copy >= 0, pc, 1.0)
+
+    def predict(self, D, copy, classes, th=None):
+        th = self.th if th is None else th
+        new = self.new_label(D, classes)
+        out = np.where(new >= 0, new, copy)
+        keep = (copy >= 0) & ((self.p_change(D, copy) < th) | (new < 0))
+        out[keep] = copy[keep]
+        return out
+
+
 def num(v):
     try:
         v = float(v)
@@ -538,13 +584,16 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=64)
     ap.add_argument("--max-tokens", type=int, default=0)
     ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--offline", action="store_true",
+                    help="no model server: every answer must already be in the cache (to rerun the orchestrator)")
+    ap.add_argument("--redo", action="store_true", help="redo runs already in agent_<task>.csv")
     a = ap.parse_args(argv)
     ad = a.out / ("agent" + (f"_{a.tag}" if a.tag else ""))
     ad.mkdir(parents=True, exist_ok=True)
     if a.report_only:
         return report(ad)
 
-    if a.backend == "openai":                  # stop early if the server is not up
+    if a.backend == "openai" and not a.offline:   # stop early if the server is not up
         import requests
         try:
             requests.get(a.api_base.rstrip("/") + "/models", timeout=10).raise_for_status()
@@ -567,6 +616,9 @@ def main(argv=None):
         yi, classes, C, cp = d["yi"], d["classes"], d["C"], d["copy"]
         path = ad / f"agent_{task}.csv"
         old = pd.read_csv(path) if path.exists() else pd.DataFrame()
+        keys_ = {(p_, b_, s_) for p_ in a.picks for b_ in a.budgets for s_ in range(a.seeds)}
+        if a.redo and len(old):
+            old = old[[k_ not in keys_ for k_ in zip(old.pick, old.budget, old.seed)]]
         rows = old.to_dict("records")
         done = set(zip(old.pick, old.budget, old.seed)) if len(old) else set()
         for pname in a.picks:
@@ -621,17 +673,28 @@ def main(argv=None):
                     h, c_ = np.arange(len(hard)), np.arange(len(hard), len(rr))
                     orch = Orchestrator().fit(D.iloc[c_].reset_index(drop=True), PP[c_], TR[c_], Q3[c_], cp[cal],
                                               yi[cal])
-                    D["orchestrator"] = classes[np.r_[orch.predict(D.iloc[h].reset_index(drop=True), PP[h], TR[h],
+                    D["orchestrator_v1"] = classes[np.r_[orch.predict(D.iloc[h].reset_index(drop=True), PP[h], TR[h],
                                                                    Q3[h], cp[hard]),
                                                       orch.predict(D.iloc[c_].reset_index(drop=True), PP[c_], TR[c_],
                                                                    Q3[c_], cp[cal])]]
-                    D["p_change"] = np.r_[orch.p_change(D.iloc[h].reset_index(drop=True), cp[hard]),
-                                          orch.p_change(D.iloc[c_].reset_index(drop=True), cp[cal])]
+                    Dh, Dc = D.iloc[h].reset_index(drop=True), D.iloc[c_].reset_index(drop=True)
+                    dec = Decider().fit(Dc, cp[cal], yi[cal], classes)
+                    D["orchestrator"] = classes[np.r_[dec.predict(Dh, cp[hard], classes),
+                                                      dec.predict(Dc, cp[cal], classes)]]
+                    D["p_change"] = np.r_[dec.p_change(Dh, cp[hard]), dec.p_change(Dc, cp[cal])]
+                    # upper bound only (uses the truth): a perfect change decision + Qwen's new label
+                    nl = Decider.new_label(D, classes)
+                    tcr = d["changed"][rr]
+                    D["upper_bound"] = classes[np.where(tcr & (nl >= 0), nl, np.where(cp[rr] >= 0, cp[rr], yi[rr]))]
                     # one-shot Qwen on the same hard fields (cache of qwen_step.py when run with the same settings)
                     if one is not None and len(hard):
                         share = qs.Facts.changed_share(cp, mask, yi)
-                        texts = one.ask([F.prompt(task, r, mask, yi, classes, post, cp, share) for r in hard],
-                                        qs.schema(classes))
+                        prs = [F.prompt(task, r, mask, yi, classes, post, cp, share) for r in hard]
+                        miss = sum(one.key(p_, qs.schema(classes)) not in one.cache for p_ in prs)
+                    if one is not None and len(hard) and a.offline and miss:
+                        log(f"  --offline: {miss} one-shot answers not cached, one-shot left out")
+                    elif one is not None and len(hard):
+                        texts = one.ask(prs, qs.schema(classes))
                         op = [qs.parse(t_, classes) for t_ in texts]
                         D["oneshot"] = [classes[x["ans"]] if x["ans"] >= 0 else None for x in op] + [None] * len(cal)
                         D["oneshot_changed"] = [x["changed"] for x in op] + [None] * len(cal)
@@ -645,7 +708,8 @@ def main(argv=None):
                     Hd = D.iloc[h]
                     as_idx = lambda col: np.array([idx.get(str(v), -1) for v in Hd[col]])
                     preds = {"CFG": base}
-                    for nm, col in (("ONE", "oneshot"), ("AGQ", "q_answer"), ("AG2", "orchestrator")):
+                    for nm, col in (("ONE", "oneshot"), ("AGQ", "q_answer"), ("AG1", "orchestrator_v1"),
+                                    ("AG2", "orchestrator")):
                         if col not in Hd:
                             continue
                         p, v = base.copy(), as_idx(col)
@@ -654,7 +718,8 @@ def main(argv=None):
                     row = {"pick": pname, "budget": b, "seed": s, "k": k, "n": n, "hard": len(hard),
                            "calls": float(Hd.n_calls.mean()), "faithful": float(Hd.faithful.mean()),
                            "parsed": float(Hd.parsed.mean()), "hard_changed": float(Hd.true_changed.mean()),
-                           "a": orch.ab[0], "b": orch.ab[1], "t": orch.t}
+                           "a": orch.ab[0], "b": orch.ab[1], "t": orch.t, "threshold": dec.th,
+                           "hacc_UB": float(np.mean(D.upper_bound.iloc[h] == D.true.iloc[h])) if len(h) else np.nan}
                     ch = d["changed"] & ~mask
                     for m, p in preds.items():
                         full = p.copy()
@@ -672,13 +737,14 @@ def main(argv=None):
                                                             + "\n\n".join(ex) + "\n")
                     log(f"{task} {pname} {b:g}% seed {s}: hard acc model {row['hacc_CFG']:.3f}"
                         + (f", one-shot {row['hacc_ONE']:.3f}" if "hacc_ONE" in row else "")
-                        + f", agent {row['hacc_AGQ']:.3f}, agent + orchestrator {row['hacc_AG2']:.3f}; "
+                        + f", agent {row['hacc_AGQ']:.3f}, orchestrator v1 {row['hacc_AG1']:.3f}, v2 "
+                          f"{row['hacc_AG2']:.3f} (threshold {dec.th:.2f}); "
                           f"{row['calls']:.1f} calls, faithful {row['faithful']:.0%}")
     report(ad)
 
 
 MN = {"CFG": "Model (Copy + F + G)", "ONE": "One-shot Qwen", "AGQ": "Agent (Qwen's answer)",
-      "AG2": "Agent + orchestrator"}
+      "AG1": "Orchestrator v1 (model picks crop)", "AG2": "Orchestrator v2 (Qwen picks crop)"}
 
 
 def report(ad: Path):
@@ -704,7 +770,10 @@ def report(ad: Path):
             L.append("")
         L += [f"{task}: {d.hard.mean():.0f} hard fields per run ({d.hard_changed.mean():.1%} changed); "
               f"{d.calls.mean():.1f} tool calls per field; faithful {d.faithful.mean():.0%}; parsed "
-              f"{d.parsed.mean():.0%}", ""]
+              f"{d.parsed.mean():.0%}"
+              + (f"; v2 change threshold {d.threshold.mean():.2f}" if "threshold" in d else "")
+              + (f". Upper bound (not a method: perfect change decision + Qwen's new crop): hard accuracy "
+                 f"{d.hacc_UB.mean():.3f}" if "hacc_UB" in d else ""), ""]
         fs = sorted(ad.glob(f"answers_{task}_*.parquet"))
         if fs:
             L += analysis(pd.concat([pd.read_parquet(f) for f in fs]), task)
@@ -718,7 +787,11 @@ def analysis(A, task):
         return []
     tc = A.true_changed.astype(bool).to_numpy()
     who = {"Model": (A.model_pc > 0.5, A.model_top), "Agent (Qwen)": (A.q_changed == "yes", A.q_answer),
-           "Agent + orchestrator": (A.orchestrator != A["last"], A.orchestrator)}
+           "Orchestrator v1": (A.orchestrator_v1 != A["last"], A.orchestrator_v1)
+           if "orchestrator_v1" in A else (A.orchestrator != A["last"], A.orchestrator),
+           "Orchestrator v2": (A.orchestrator != A["last"], A.orchestrator)}
+    if "orchestrator_v1" not in A:
+        who.pop("Orchestrator v2")
     if "oneshot" in A:
         who = {"Model": who["Model"], "One-shot Qwen": (A.oneshot_changed == "yes", A.oneshot)} | \
               {k: v for k, v in who.items() if k != "Model"}
