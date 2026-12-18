@@ -74,11 +74,12 @@ Test without a model: `--backend rule` (answers the model's estimate).
 
 ## Agent: Qwen collects evidence, the orchestrator decides
 
-`agent_step.py` (design in `AGENT_DESIGN.md`). For each hard field (default 500), Qwen gets a short card (task,
+`agent_step.py` (explained in `FRAMEWORK.md`: steps, tools, orchestrator, baselines, scores). For each hard field (default 500), Qwen gets a short card (task,
 options, last year's label) and calls tools on the knowledge graph one at a time (at most 6): `history`,
 `transitions` (how fields with the same last-year label changed in the graph's past years), `satellite`
 (AlphaEarth change), `look_alike` (picked fields with the most similar AlphaEarth picture this year), `neighbours`,
-`water`, `place`, `model`. Each result gets an id; Qwen then fills an answer form citing the ids. Tool choice
+`water`, `place`, `model`, and `season` (monthly NDVI and ET, this year and last year, when the graph has them
+from `field_season.py` + `attach_yearly.py`). Each result gets an id; Qwen then fills an answer form citing the ids. Tool choice
 and the form are JSON schemas the server enforces; tool turns run without thinking, the final form with
 `--reasoning low`.
 

@@ -60,6 +60,7 @@ sys.path.insert(0, str(HERE))
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 import lastyear_test as ly
 import qwen_step as qs
@@ -76,7 +77,47 @@ TOOLS = {
     "water": "water rights, priority year, sources, flow, canal delivery area",
     "place": "acres, county, catchment elevation, rain, temperature",
     "model": "a statistical model's top 5 labels and its probability that the field changed",
+    "season": "the field's monthly greenness (NDVI, Sentinel-2) and water use (ET, OpenET), April to October, "
+              "this year and last year",
 }
+MONTHS = [4, 5, 6, 7, 8, 9, 10]
+MON = {4: "Apr", 5: "May", 6: "Jun", 7: "Jul", 8: "Aug", 9: "Sep", 10: "Oct"}
+
+
+def load_season(graph: Path, ids):
+    """Monthly NDVI and ET (n x 7 each, NaN if missing) for these field ids, from the field nodes (attach_yearly.py)
+    or from features/season_fields_<y>.parquet (field_season.py); None if the graph has neither."""
+    nd = [f"ndvi_m{m:02d}" for m in MONTHS]
+    et = [f"et_m{m:02d}" for m in MONTHS]
+    names = pq.read_schema(graph / "nodes" / "field.parquet").names
+    if all(c in names for c in nd):
+        t = pq.read_table(graph / "nodes" / "field.parquet", columns=["id"] + [c for c in nd + et if c in names])
+        t = t.to_pandas().drop_duplicates("id").set_index("id")
+    else:
+        parts = sorted((graph / "features").glob("season_fields_*.parquet"))
+        if not parts:
+            return None
+        t = pd.concat([pd.read_parquet(x) for x in parts]).drop_duplicates("field").set_index("field")
+    t = t.reindex(pd.Index(ids))
+    get = lambda cols: np.stack([pd.to_numeric(t[c], errors="coerce").to_numpy(float) if c in t else
+                                 np.full(len(t), np.nan) for c in cols], 1)
+    return get(nd), get(et)
+
+
+def season_summary(v, e):
+    ok = np.isfinite(v)
+    if ok.sum() < 3:
+        return None
+    w = np.where(ok, v, np.nan)
+    return {"peak_ndvi": round(float(np.nanmax(w)), 2), "peak_month": MON[MONTHS[int(np.nanargmax(w))]],
+            "months_with_ndvi_above_0.5": int((w > 0.5).sum()),
+            "drops_over_0.15_(cuttings_or_harvest)": int((np.diff(w) < -0.15).sum()),
+            "season_et_mm": round(float(np.nansum(e)), 0) if np.isfinite(e).any() else None}
+
+
+def season_diff(a, b):
+    ok = np.isfinite(a) & np.isfinite(b)
+    return float(np.mean(np.abs(a[ok] - b[ok]))) if ok.sum() >= 3 else np.nan
 SYSTEM = (
     "You are an agronomist who knows Utah farming, crop rotations, water rights and irrigation. You decide one farm "
     "field's state this year from evidence in a knowledge graph. You collect the evidence yourself with tools, one "
@@ -120,8 +161,9 @@ def final_schema(classes):
 class Tools:
     """Tool results for one task and one view of the picked labels (mask)."""
 
-    def __init__(self, F: qs.Facts, S, task, mask, post):
+    def __init__(self, F: qs.Facts, S, task, mask, post, season=None):
         d = S["T"][task]
+        self.season = season
         self.F, self.S, self.task, self.mask, self.post = F, S, task, mask, post
         self.yi, self.classes, self.copy = d["yi"], d["classes"], d["copy"]
         self.picked = np.flatnonzero(mask)
@@ -181,6 +223,20 @@ class Tools:
 
     def t_place(self, r):
         return self.F.place[r]
+
+    def t_season(self, r):
+        nd, et, nd0, et0 = self.season
+        curve = lambda v, e: {"ndvi": {MON[m]: round(float(x), 2) for m, x in zip(MONTHS, v) if np.isfinite(x)},
+                              "et_mm": {MON[m]: round(float(x), 0) for m, x in zip(MONTHS, e) if np.isfinite(x)},
+                              "summary": season_summary(v, e)}
+        out = {"this_year": curve(nd[r], et[r]), "last_year": curve(nd0[r], et0[r])}
+        dd = season_diff(nd[r], nd0[r])
+        if np.isfinite(dd):
+            ok = np.isfinite(nd[r]) & np.isfinite(nd0[r])
+            cc = np.corrcoef(nd[r][ok], nd0[r][ok])[0, 1] if ok.sum() >= 3 else np.nan
+            out["this_vs_last_year"] = {"mean_abs_ndvi_difference": round(dd, 2),
+                                        "curve_correlation": round(float(cc), 2) if np.isfinite(cc) else None}
+        return out
 
     def t_model(self, r):
         p, c = self.post[r], self.copy[r]
@@ -323,7 +379,8 @@ class Chat:
         return [self.cache.get(k, "") for k in keys]
 
 
-RULE_ORDER = ["model", "history", "transitions", "satellite", "look_alike", "neighbours", "water", "place"]
+RULE_ORDER = ["model", "history", "season", "transitions", "satellite", "look_alike", "neighbours", "water",
+              "place"]
 
 
 def rule_reply(conv, schema):
@@ -447,7 +504,10 @@ def change_features(D):
     q = (D.q_changed == "yes").astype(float).to_numpy()
     qp = D.q_p.fillna(0.5).to_numpy()
     fa = D.faithful.astype(float).to_numpy()
-    return np.c_[q * fa, q * (1 - fa), qp * fa, D.model_pc.fillna(0.5), D.sat_pct.fillna(0.5)]
+    X = np.c_[q * fa, q * (1 - fa), qp * fa, D.model_pc.fillna(0.5), D.sat_pct.fillna(0.5)]
+    if "season_diff" in D and D.season_diff.notna().any():      # NDVI curve change since last year
+        X = np.c_[X, D.season_diff.fillna(D.season_diff.median()).to_numpy()]
+    return X
 
 
 class Orchestrator:
@@ -604,6 +664,22 @@ def main(argv=None):
     log = lambda m: print(f"{m}  ({time.time() - t0:.0f} s)", flush=True)
     S = ly.prepare(a.graph, a.year, a.out, a.tasks, log=log)
     F = qs.Facts(S, a.graph, a.year, a.tasks)
+    sn, sl = load_season(a.graph, S["f"].id), load_season(a.graph, S["L"].old.fillna("none"))
+    season = None
+    if sn is not None and np.isfinite(sn[0]).any(1).mean() > 0.2:
+        season = (sn[0], sn[1], sl[0], sl[1])
+        log(f"NDVI / ET: this year {np.isfinite(sn[0]).any(1).mean():.0%} of fields, last year "
+            f"{np.isfinite(sl[0]).any(1).mean():.0%}")
+        # inputs for the "Model + NDVI/ET" baseline: both years' curves and their difference, standardized
+        Z = np.hstack([sn[0], sn[1], sl[0], sl[1], sn[0] - sl[0]])
+        Zm = np.isfinite(Z)
+        mu, sd = np.nanmean(Z, 0), np.nanstd(Z, 0) + 1e-6
+        Z = np.where(Zm, (Z - mu) / sd, 0.0)
+        S_nd = dict(S, Xlast=np.hstack([S["Xlast"], Z, (~Zm).any(1, keepdims=True)]).astype(np.float32))
+    else:
+        log("no NDVI / ET in the graph (field_season.py + attach_yearly.py): the season tool and the NDVI "
+            "baseline are left out")
+    a.tools = [t for t in a.tools if t != "season" or season is not None]
     log("facts ready")
     chat = Chat(a, ad / "cache.jsonl")
     one = None if a.no_oneshot else qs.Asker(SimpleNamespace(model=a.model, reasoning=a.reasoning,
@@ -640,7 +716,7 @@ def main(argv=None):
                     mask2[hold] = False
                     post2 = ly.cfg_proba(S, task, np.flatnonzero(mask2), s)[0]
                     cal = hold[np.argsort(post2[hold].max(1))[:a.calib]]
-                    T1, T2 = Tools(F, S, task, mask, post), Tools(F, S, task, mask2, post2)
+                    T1, T2 = Tools(F, S, task, mask, post, season), Tools(F, S, task, mask2, post2, season)
                     mk = lambda r, T: card(task, a.year, classes, T.last(r), int(F.run[task][r]),
                                            [t for t in TOOLS if t in a.tools], a.max_calls)
                     jobs = [(r, T1, mk(r, T1)) for r in hard] + [(r, T2, mk(r, T2)) for r in cal]
@@ -667,7 +743,9 @@ def main(argv=None):
                             "change_due_evidence", "satellite_evidence")},
                         "faithful": [faithful(f, x["used"], F.change_pct[r]) for f, x, r in zip(forms, st, rr)],
                         "parsed": [str(f.get("answer")) in idx for f in forms],
-                        "true": classes[yi[rr]], "true_changed": d["changed"][rr]})
+                        "true": classes[yi[rr]], "true_changed": d["changed"][rr],
+                        "season_diff": [season_diff(season[0][r], season[2][r]) if season else np.nan
+                                        for r in rr]})
                     TR = np.stack([T1.trans.vector(F.last[task][r], int(F.run[task][r]), classes) for r in rr])
                     Q3 = top3_dist(forms, classes, C)
                     h, c_ = np.arange(len(hard)), np.arange(len(hard), len(rr))
@@ -707,7 +785,15 @@ def main(argv=None):
                     base = post.argmax(1)
                     Hd = D.iloc[h]
                     as_idx = lambda col: np.array([idx.get(str(v), -1) for v in Hd[col]])
-                    preds = {"CFG": base}
+                    # baselines without an LLM (the whole map from one model)
+                    preds = {}
+                    for nm, X in (("F_NOW", S["Xnow"]), ("F_LAST", S["Xlast"])):
+                        seen, P = ly.common.train_proba(X, yi, sel, s)
+                        preds[nm] = seen[P.argmax(1)]
+                    preds["FG_LAST"] = ly.cfg_proba(S, task, sel, s)[1].argmax(1)
+                    preds["CFG"] = base
+                    if season is not None:
+                        preds["CFGN"] = ly.cfg_proba(S_nd, task, sel, s)[0].argmax(1)
                     for nm, col in (("ONE", "oneshot"), ("AGQ", "q_answer"), ("AG1", "orchestrator_v1"),
                                     ("AG2", "orchestrator")):
                         if col not in Hd:
@@ -721,6 +807,7 @@ def main(argv=None):
                            "a": orch.ab[0], "b": orch.ab[1], "t": orch.t, "threshold": dec.th,
                            "hacc_UB": float(np.mean(D.upper_bound.iloc[h] == D.true.iloc[h])) if len(h) else np.nan}
                     ch = d["changed"] & ~mask
+                    row["season"] = season is not None
                     for m, p in preds.items():
                         full = p.copy()
                         full[sel] = yi[sel]
@@ -743,37 +830,49 @@ def main(argv=None):
     report(ad)
 
 
-MN = {"CFG": "Model (Copy + F + G)", "ONE": "One-shot Qwen", "AGQ": "Agent (Qwen's answer)",
-      "AG1": "Orchestrator v1 (model picks crop)", "AG2": "Orchestrator v2 (Qwen picks crop)"}
+GROUPS = [
+    ("No LLM", {"F_NOW": "AlphaEarth classifier (F)", "F_LAST": "F + last year's labels",
+                "FG_LAST": "F + neighbours (G) + last year", "CFG": "Model: F + G + last-year prior",
+                "CFGN": "Model + NDVI/ET curves"}),
+    ("LLM alone", {"ONE": "One-shot Qwen (fixed facts)", "AGQ": "Agent: Qwen's own answer"}),
+    ("Agent + orchestrator", {"AG1": "Orchestrator v1 (model picks crop)", "AG2": "Orchestrator v2 (Qwen picks crop)"}),
+]
+METRICS = [("hacc", "hard fields acc."), ("f1", "full macro-F1"), ("minor", "minority F1"), ("acc", "full acc."),
+           ("chacc", "changed fields acc.")]
 
 
 def report(ad: Path):
     L = ["# Agent: Qwen collects evidence, the orchestrator decides", "",
-         "Only the hard fields (not picked, the model least sure) get a new answer; the rest keep the model's. "
-         "Mean over seeds.", ""]
+         "Hard fields = the fields not picked where the model (F + G + last-year prior) is least sure. No-LLM rows "
+         "predict every field with one model. LLM and agent rows change only the hard fields and keep the model's "
+         "answer elsewhere. Full scores: all fields (picked keep their label). Changed fields: fields not picked whose "
+         "label changed since last year. Mean over seeds.", ""]
     for task in ly.TASKS:
         p = ad / f"agent_{task}.csv"
         if not p.exists():
             continue
         d = pd.read_csv(p)
-        ms = [m for m in MN if f"f1_{m}" in d]
-        hm = d.groupby(["pick", "budget"]).mean(numeric_only=True)
-        for metric, title in (("hacc", "accuracy on hard fields"), ("f1", "full macro-F1"), ("acc", "full accuracy"),
-                              ("chacc", "accuracy on changed fields")):
-            L += [f"## {task}: {title}", "", "| pick | budget | " + " | ".join(MN[m] for m in ms) + " |",
-                  "|---|---:|" + "---:|" * len(ms)]
-            for (pk, b), x in hm.iterrows():
-                v = [x.get(f"{metric}_{m}", np.nan) for m in ms]
-                best = np.nanmax(v)
-                L.append(f"| {pk} | {b:g}% | " + " | ".join(f"**{u:.3f}**" if u == best else f"{u:.3f}" for u in v)
-                         + " |")
+        for (pk, b), x in d.groupby(["pick", "budget"]).mean(numeric_only=True).iterrows():
+            L += [f"## {task}, {pk} pick, {b:g}% labelled", "",
+                  "| group | method | " + " | ".join(t for _, t in METRICS) + " |",
+                  "|---|---|" + "---:|" * len(METRICS)]
+            cols = {m: [x.get(f"{k}_{m}", np.nan) for k, _ in METRICS] for _, g in GROUPS for m in g}
+            best = [np.nanmax([v[i] for v in cols.values()]) for i in range(len(METRICS))]
+            for gname, g in GROUPS:
+                for m, name in g.items():
+                    if np.isnan(cols[m]).all():
+                        continue
+                    L.append(f"| {gname} | {name} | " + " | ".join(
+                        "" if np.isnan(v) else f"**{v:.3f}**" if v == best[i] else f"{v:.3f}"
+                        for i, v in enumerate(cols[m])) + " |")
+            if "hacc_UB" in x:
+                L.append(f"| reference | upper bound: perfect change decision + Qwen's crop (uses the truth) | "
+                         f"{x.hacc_UB:.3f} |" + " |" * (len(METRICS) - 1))
             L.append("")
         L += [f"{task}: {d.hard.mean():.0f} hard fields per run ({d.hard_changed.mean():.1%} changed); "
               f"{d.calls.mean():.1f} tool calls per field; faithful {d.faithful.mean():.0%}; parsed "
-              f"{d.parsed.mean():.0%}"
-              + (f"; v2 change threshold {d.threshold.mean():.2f}" if "threshold" in d else "")
-              + (f". Upper bound (not a method: perfect change decision + Qwen's new crop): hard accuracy "
-                 f"{d.hacc_UB.mean():.3f}" if "hacc_UB" in d else ""), ""]
+              f"{d.parsed.mean():.0%}" + (f"; v2 change threshold {d.threshold.mean():.2f}" if "threshold" in d else "")
+              + ("; NDVI season tool on" if "season" in d and d.season.all() else "; no NDVI season tool"), ""]
         fs = sorted(ad.glob(f"answers_{task}_*.parquet"))
         if fs:
             L += analysis(pd.concat([pd.read_parquet(f) for f in fs]), task)
@@ -804,7 +903,15 @@ def analysis(A, task):
         L.append(f"| {nm} | {pr.mean():.0%} | {(pr & tc).sum() / max(pr.sum(), 1):.2f} | "
                  f"{(pr & tc).sum() / max(tc.sum(), 1):.2f} | {np.mean(ans[tc] == A.true.to_numpy()[tc]):.2f} | "
                  f"{np.mean(ans[~tc] == A.true.to_numpy()[~tc]):.2f} |")
-    L += ["", "Tool use (share of fields that called it, and how often the orchestrator was right then):", "",
+    ch = A[tc]
+    top = ch.groupby(["last", "true"]).size().sort_values(ascending=False).head(10)
+    L += ["", "Which changes, and who gets them right (hard fields that really changed, the 10 most common):", "",
+          "| last year -> this year | fields | model | agent (Qwen) | orchestrator v2 |", "|---|---:|---:|---:|---:|"]
+    for (la, tr), nn in top.items():
+        g = ch[(ch["last"] == la) & (ch.true == tr)]
+        L.append(f"| {la} -> {tr} | {nn} | {np.mean(g.model_top == tr):.2f} | {np.mean(g.q_answer == tr):.2f} | "
+                 f"{np.mean(g.orchestrator == tr):.2f} |")
+    L += ["", "Tool use (share of fields that called it, and how often orchestrator v2 was right then):", "",
           "| tool | called | right when called | right when not |", "|---|---:|---:|---:|"]
     right = (A.orchestrator == A.true).to_numpy()
     for t in TOOLS:
