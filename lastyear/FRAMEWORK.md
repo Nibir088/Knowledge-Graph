@@ -36,6 +36,7 @@ fallow) in 2023, for all 157k Utah fields, with only a few fields surveyed.
 | satellite | how much the AlphaEarth picture changed since last year (percentile) |
 | look_alike | the 10 surveyed fields whose AlphaEarth picture this year is most similar, and their crops |
 | season | monthly NDVI (greenness) and ET (water use), April–October, this year and last year, with a summary: peak month, green months, drops (cuttings, harvest) |
+| soil | POLARIS soil, 0–30 cm: texture, sand, clay, organic matter, pH, drainage (ksat), water holding, with p5–p95 ranges; does not change between years, so it says what the field can grow, not whether it changed |
 | neighbours | surveyed linked fields: crop now, how many changed and to what |
 | water | water rights, priority year, sources, flow, canal delivery area |
 | place | acres, county, elevation, rain, temperature |
@@ -61,6 +62,8 @@ after thinking, in a JSON form the server enforces.
 | No LLM | F + neighbours (G) + last year | adds the knowledge-graph links |
 | No LLM | Model: F + G + last-year prior | our base model (step 1) |
 | No LLM | Model + NDVI/ET curves | the same model with the season curves as inputs: does the LLM add anything beyond the data? |
+| No LLM | Model + POLARIS soil | the model with the soil summary as inputs |
+| No LLM | Model + NDVI/ET + soil | both |
 | LLM alone | One-shot Qwen | Qwen gets one fixed block of facts and answers once (`qwen_step.py`) |
 | LLM alone | Agent: Qwen's own answer | the agent's answer, no orchestrator |
 | Ours | Orchestrator v1 / v2 | agent + orchestrator |

@@ -79,7 +79,8 @@ options, last year's label) and calls tools on the knowledge graph one at a time
 `transitions` (how fields with the same last-year label changed in the graph's past years), `satellite`
 (AlphaEarth change), `look_alike` (picked fields with the most similar AlphaEarth picture this year), `neighbours`,
 `water`, `place`, `model`, and `season` (monthly NDVI and ET, this year and last year, when the graph has them
-from `field_season.py` + `attach_yearly.py`). Each result gets an id; Qwen then fills an answer form citing the ids. Tool choice
+from `field_season.py` + `attach_yearly.py`), and `soil` (POLARIS 0-30 cm texture, organic matter, pH, drainage, water
+holding, from `scripts/polaris_soil.py`). Each result gets an id; Qwen then fills an answer form citing the ids. Tool choice
 and the form are JSON schemas the server enforces; tool turns run without thinking, the final form with
 `--reasoning low`.
 

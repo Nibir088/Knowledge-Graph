@@ -79,6 +79,8 @@ TOOLS = {
     "model": "a statistical model's top 5 labels and its probability that the field changed",
     "season": "the field's monthly greenness (NDVI, Sentinel-2) and water use (ET, OpenET), April to October, "
               "this year and last year",
+    "soil": "the field's soil, 0-30 cm (POLARIS): texture, sand, clay, organic matter, pH, drainage, water "
+            "holding, with uncertainty ranges",
 }
 MONTHS = [4, 5, 6, 7, 8, 9, 10]
 MON = {4: "Apr", 5: "May", 6: "Jun", 7: "Jul", 8: "Aug", 9: "Sep", 10: "Oct"}
@@ -102,6 +104,43 @@ def load_season(graph: Path, ids):
     get = lambda cols: np.stack([pd.to_numeric(t[c], errors="coerce").to_numpy(float) if c in t else
                                  np.full(len(t), np.nan) for c in cols], 1)
     return get(nd), get(et)
+
+
+SOIL = ["soil_sand_pct", "soil_clay_pct", "soil_om_pct", "soil_ph", "soil_ksat_cmhr", "soil_bd", "soil_theta_s",
+        "soil_theta_r", "soil_water_storage"]
+
+
+def load_soil(graph: Path, ids):
+    """POLARIS soil summary (scripts/polaris_soil.py) for these field ids, from the field nodes (--attach) or from
+    features/soil_fields.parquet; None if the graph has neither."""
+    names = pq.read_schema(graph / "nodes" / "field.parquet").names
+    if "soil_sand_pct" in names:
+        cols = [c for c in names if c.startswith("soil_")]
+        t = pq.read_table(graph / "nodes" / "field.parquet", columns=["id"] + cols).to_pandas()
+        t = t.drop_duplicates("id").set_index("id")
+    elif (graph / "features" / "soil_fields.parquet").exists():
+        t = pd.read_parquet(graph / "features" / "soil_fields.parquet").drop_duplicates("field").set_index("field")
+    else:
+        return None
+    return t.reindex(pd.Index(ids))
+
+
+def drainage(k):
+    """Drainage words from saturated hydraulic conductivity (cm/hr), roughly the USDA classes."""
+    return ("very slow" if k < 0.15 else "slow" if k < 0.5 else "moderate" if k < 2 else
+            "moderately rapid" if k < 6 else "rapid")
+
+
+def soil_matrix(T):
+    """Standardized soil inputs for the model baselines (log of ksat and organic matter); missing -> 0 plus a flag."""
+    Z = np.stack([pd.to_numeric(T[c], errors="coerce").to_numpy(float) if c in T else np.full(len(T), np.nan)
+                  for c in SOIL], 1)
+    for c in ("soil_ksat_cmhr", "soil_om_pct"):
+        i = SOIL.index(c)
+        Z[:, i] = np.log10(np.clip(Z[:, i], 1e-3, None))
+    Zm = np.isfinite(Z)
+    mu, sd = np.nanmean(Z, 0), np.nanstd(Z, 0) + 1e-6
+    return np.hstack([np.where(Zm, (Z - mu) / sd, 0.0), (~Zm).any(1, keepdims=True)])
 
 
 def season_summary(v, e):
@@ -161,9 +200,9 @@ def final_schema(classes):
 class Tools:
     """Tool results for one task and one view of the picked labels (mask)."""
 
-    def __init__(self, F: qs.Facts, S, task, mask, post, season=None):
+    def __init__(self, F: qs.Facts, S, task, mask, post, season=None, soil=None):
         d = S["T"][task]
-        self.season = season
+        self.season, self.soil = season, soil
         self.F, self.S, self.task, self.mask, self.post = F, S, task, mask, post
         self.yi, self.classes, self.copy = d["yi"], d["classes"], d["copy"]
         self.picked = np.flatnonzero(mask)
@@ -237,6 +276,22 @@ class Tools:
             out["this_vs_last_year"] = {"mean_abs_ndvi_difference": round(dd, 2),
                                         "curve_correlation": round(float(cc), 2) if np.isfinite(cc) else None}
         return out
+
+    def t_soil(self, r):
+        x = self.soil.iloc[r]
+        g = lambda c, nd=1: round(float(x[c]), nd) if c in x and pd.notna(x[c]) else None
+        if g("soil_sand_pct") is None:
+            return {"soil": "no POLARIS value for this field"}
+        rng = lambda c, nd=1: [g(c + "_p5", nd), g(c + "_p95", nd)] if g(c + "_p5", nd) is not None else None
+        k = g("soil_ksat_cmhr", 2)
+        out = {"texture": x.get("soil_texture"), "sand_pct": g("soil_sand_pct"), "clay_pct": g("soil_clay_pct"),
+               "silt_pct": round(100 - g("soil_sand_pct") - g("soil_clay_pct"), 1) if g("soil_clay_pct") else None,
+               "organic_matter_pct": g("soil_om_pct", 2), "ph": g("soil_ph"),
+               "drainage": (drainage(k) + f" (ksat {k} cm/hr)") if k is not None else None,
+               "water_holding_m3_per_m3": g("soil_water_storage", 2), "bulk_density_g_cm3": g("soil_bd", 2),
+               "uncertainty_p5_p95": {"sand_pct": rng("soil_sand_pct"), "clay_pct": rng("soil_clay_pct"),
+                                      "ksat_cm_hr": rng("soil_ksat_cmhr", 2)}}
+        return {k2: v for k2, v in out.items() if v is not None}
 
     def t_model(self, r):
         p, c = self.post[r], self.copy[r]
@@ -380,7 +435,7 @@ class Chat:
 
 
 RULE_ORDER = ["model", "history", "season", "transitions", "satellite", "look_alike", "neighbours", "water",
-              "place"]
+              "place", "soil"]
 
 
 def rule_reply(conv, schema):
@@ -680,6 +735,17 @@ def main(argv=None):
         log("no NDVI / ET in the graph (field_season.py + attach_yearly.py): the season tool and the NDVI "
             "baseline are left out")
     a.tools = [t for t in a.tools if t != "season" or season is not None]
+    soil = load_soil(a.graph, S["f"].id)
+    if soil is not None and soil["soil_sand_pct"].notna().mean() > 0.2:
+        log(f"POLARIS soil: {soil['soil_sand_pct'].notna().mean():.0%} of fields")
+        Zs = soil_matrix(soil)
+        S_soil = dict(S, Xlast=np.hstack([S["Xlast"], Zs]).astype(np.float32))
+        if season is not None:
+            S_ns = dict(S, Xlast=np.hstack([S_nd["Xlast"], Zs]).astype(np.float32))
+    else:
+        soil = None
+        log("no POLARIS soil in the graph (scripts/polaris_soil.py): the soil tool and the soil baseline are left out")
+    a.tools = [t for t in a.tools if t != "soil" or soil is not None]
     log("facts ready")
     chat = Chat(a, ad / "cache.jsonl")
     one = None if a.no_oneshot else qs.Asker(SimpleNamespace(model=a.model, reasoning=a.reasoning,
@@ -716,7 +782,7 @@ def main(argv=None):
                     mask2[hold] = False
                     post2 = ly.cfg_proba(S, task, np.flatnonzero(mask2), s)[0]
                     cal = hold[np.argsort(post2[hold].max(1))[:a.calib]]
-                    T1, T2 = Tools(F, S, task, mask, post, season), Tools(F, S, task, mask2, post2, season)
+                    T1, T2 = Tools(F, S, task, mask, post, season, soil), Tools(F, S, task, mask2, post2, season, soil)
                     mk = lambda r, T: card(task, a.year, classes, T.last(r), int(F.run[task][r]),
                                            [t for t in TOOLS if t in a.tools], a.max_calls)
                     jobs = [(r, T1, mk(r, T1)) for r in hard] + [(r, T2, mk(r, T2)) for r in cal]
@@ -794,6 +860,10 @@ def main(argv=None):
                     preds["CFG"] = base
                     if season is not None:
                         preds["CFGN"] = ly.cfg_proba(S_nd, task, sel, s)[0].argmax(1)
+                    if soil is not None:
+                        preds["CFGS"] = ly.cfg_proba(S_soil, task, sel, s)[0].argmax(1)
+                        if season is not None:
+                            preds["CFGNS"] = ly.cfg_proba(S_ns, task, sel, s)[0].argmax(1)
                     for nm, col in (("ONE", "oneshot"), ("AGQ", "q_answer"), ("AG1", "orchestrator_v1"),
                                     ("AG2", "orchestrator")):
                         if col not in Hd:
@@ -808,6 +878,7 @@ def main(argv=None):
                            "hacc_UB": float(np.mean(D.upper_bound.iloc[h] == D.true.iloc[h])) if len(h) else np.nan}
                     ch = d["changed"] & ~mask
                     row["season"] = season is not None
+                    row["soil"] = soil is not None
                     for m, p in preds.items():
                         full = p.copy()
                         full[sel] = yi[sel]
@@ -833,7 +904,8 @@ def main(argv=None):
 GROUPS = [
     ("No LLM", {"F_NOW": "AlphaEarth classifier (F)", "F_LAST": "F + last year's labels",
                 "FG_LAST": "F + neighbours (G) + last year", "CFG": "Model: F + G + last-year prior",
-                "CFGN": "Model + NDVI/ET curves"}),
+                "CFGN": "Model + NDVI/ET curves", "CFGS": "Model + POLARIS soil",
+                "CFGNS": "Model + NDVI/ET + soil"}),
     ("LLM alone", {"ONE": "One-shot Qwen (fixed facts)", "AGQ": "Agent: Qwen's own answer"}),
     ("Agent + orchestrator", {"AG1": "Orchestrator v1 (model picks crop)", "AG2": "Orchestrator v2 (Qwen picks crop)"}),
 ]
@@ -872,7 +944,8 @@ def report(ad: Path):
         L += [f"{task}: {d.hard.mean():.0f} hard fields per run ({d.hard_changed.mean():.1%} changed); "
               f"{d.calls.mean():.1f} tool calls per field; faithful {d.faithful.mean():.0%}; parsed "
               f"{d.parsed.mean():.0%}" + (f"; v2 change threshold {d.threshold.mean():.2f}" if "threshold" in d else "")
-              + ("; NDVI season tool on" if "season" in d and d.season.all() else "; no NDVI season tool"), ""]
+              + ("; NDVI season tool on" if "season" in d and d.season.all() else "; no NDVI season tool")
+              + ("; soil tool on" if "soil" in d and d.soil.all() else "; no soil tool"), ""]
         fs = sorted(ad.glob(f"answers_{task}_*.parquet"))
         if fs:
             L += analysis(pd.concat([pd.read_parquet(f) for f in fs]), task)

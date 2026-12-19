@@ -28,6 +28,7 @@ pip install -r requirements.txt
 | | `map_utah_simple.py` | `<graph>/map_<huc12>.html` |
 | | `field_pixels.py` | `<graph>/features/`: AlphaEarth, TESSERA, NAIP per field pixel |
 | | `field_season.py` | `<graph>/features/season_fields_<y>.parquet`: monthly ET (OpenET) and NDVI (Sentinel-2) per field-year |
+| | `polaris_soil.py` | `<graph>/features/soil_fields.parquet`: POLARIS soil (texture, sand, clay, organic matter, pH, ksat, water holding, with p5/p95) per field; `--attach` puts it on the field nodes |
 | | `attach_yearly.py` | adds to an existing graph: Catchment growing-season temperature, reference ET, precipitation per year; Field monthly ET and NDVI |
 
 Whole state:
@@ -141,6 +142,24 @@ python scripts/field_season.py --graph graph_UT_state --ee-project <project> --w
 
 Output `<graph>/features/season/year=<y>/*.parquet` (per batch, a stopped run continues) and
 `season_fields_<y>.parquet` (field, et_m04..et_m10, ndvi_m04..ndvi_m10).
+
+## Field soil (`polaris_soil.py`)
+
+POLARIS (Chaney et al. 2016, 2019): probabilistic 30 m soil maps for the contiguous US, from SSURGO with machine
+learning. The script downloads the 1 x 1 degree tiles under the fields (Utah: about 25) for 8 properties (sand, clay,
+om, ph, ksat, bd, theta_s, theta_r), 3 depths (0-5, 5-15, 15-30 cm) and 3 stats (mean, p5, p95), averages the pixels
+inside each field polygon (a field smaller than a pixel takes the pixel under it) and writes a 0-30 cm summary per
+field: `soil_sand_pct, soil_clay_pct, soil_om_pct, soil_ph, soil_ksat_cmhr, soil_bd, soil_theta_s, soil_theta_r,
+soil_water_storage, soil_texture` and `_p5` / `_p95` ranges. `--check` gets one tile of two layers: run it first.
+
+```bash
+python scripts/polaris_soil.py --graph graph_UT_state --check
+python scripts/polaris_soil.py --graph graph_UT_state --attach
+```
+
+Output `<graph>/features/soil/tile_*.parquet` (per tile, a stopped run continues), `soil_fields_layers.parquet`
+(every layer, POLARIS units: om and ksat in log10) and `soil_fields.parquet`. `--base-url` can point to a folder of
+tiles already downloaded, with the server's layout (`<prop>/<stat>/<depth>/lat<S><N>_lon<W><E>.tif`).
 
 ## Yearly values into the graph (`attach_yearly.py`)
 
