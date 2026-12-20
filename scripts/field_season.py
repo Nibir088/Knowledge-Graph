@@ -81,14 +81,42 @@ def season_image(ee, year: int, months, a):
 
 
 def to_ee(ee, batch, simplify_m: float):
+    orig = batch.to_crs(4326).geometry.values
     g = batch.to_crs(UTM).geometry.simplify(simplify_m).to_crs(4326)
     feats = []
-    for fid, geom in zip(batch["id"].values, g.values):
-        if geom is None or geom.is_empty:
+    for fid, geom, raw in zip(batch["id"].values, g.values, orig):
+        if raw is None or raw.is_empty:
             continue
-        gj = shapely.geometry.mapping(shapely.set_precision(geom, 1e-6))
-        feats.append(ee.Feature(ee.Geometry(gj, geodesic=False), {"field": fid}))
+        ok = None
+        for cand in (geom, raw):                # simplified first, then the original polygon
+            pg = polygonal(cand)
+            if pg is None:
+                continue
+            try:
+                ok = ee.Geometry(shapely.geometry.mapping(pg), geodesic=False)
+                break
+            except Exception:
+                continue
+        if ok is None:                          # broken or tiny polygon: the pixel under its representative point
+            pt = raw.representative_point()
+            ok = ee.Geometry.Point([pt.x, pt.y])
+        feats.append(ee.Feature(ok, {"field": fid}))
     return ee.FeatureCollection(feats)
+
+
+def polygonal(geom):
+    """A valid (Multi)Polygon with 1e-6 degree precision, or None (empty, a line or a point after simplifying)."""
+    if geom is None or geom.is_empty:
+        return None
+    g = shapely.set_precision(shapely.make_valid(geom), 1e-6)
+    if g.is_empty:
+        return None
+    if g.geom_type == "GeometryCollection":
+        parts = [x for x in g.geoms if x.geom_type in ("Polygon", "MultiPolygon") and not x.is_empty]
+        g = shapely.unary_union(parts) if parts else None
+    if g is None or g.is_empty or g.geom_type not in ("Polygon", "MultiPolygon") or not g.is_valid:
+        return None
+    return g
 
 
 def reduce_batch(ee, img, batch, a, cols) -> pd.DataFrame:
