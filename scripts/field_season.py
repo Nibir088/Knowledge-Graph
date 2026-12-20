@@ -155,9 +155,9 @@ def merge_year(out: Path, year: int, fields, cols):
     s.to_parquet(out / f"season_fields_{year}.parquet", index=False)
     et = [c for c in cols if c.startswith("et_")]
     nd = [c for c in cols if c.startswith("ndvi_")]
-    log(f"{year}: {len(s):,} fields; no ET at all {int(s[et].isna().all(1).sum()):,}, no NDVI at all "
-        f"{int(s[nd].isna().all(1).sum()):,}; median season ET {np.nanmedian(s[et].sum(1, min_count=1)):.0f} mm, "
-        f"median peak NDVI {np.nanmedian(s[nd].max(1)):.2f}")
+    log(f"{year}: {len(s):,} fields; no ET at all {int(s[et].isna().all(axis=1).sum()):,}, no NDVI at all "
+        f"{int(s[nd].isna().all(axis=1).sum()):,}; median season ET {np.nanmedian(s[et].sum(axis=1, min_count=1)):.0f} mm, "
+        f"median peak NDVI {np.nanmedian(s[nd].max(axis=1)):.2f}")
 
 
 def main() -> int:
