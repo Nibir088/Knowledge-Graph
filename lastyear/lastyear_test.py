@@ -187,7 +187,7 @@ def cfg_proba(S, task, sel, seed):
     yi = d["yi"]
     seen, P = common.train_proba(S["Xlast"], yi, sel, seed)
     ys = np.searchsorted(seen, yi[sel])
-    PG = np.exp(lg(P) + lg(g_model(P, S["links"], LINKS, S["Inb"], sel, ys, seed)))
+    PG = np.exp(lg(P) + lg(g_model(P, S["links"], S.get("link_names", LINKS), S["Inb"], sel, ys, seed)))
     PG /= PG.sum(1, keepdims=True)
     Pfull = np.repeat(PG.mean(1, keepdims=True), d["C"], 1)        # classes not in the pick: neutral
     Pfull[:, seen] = PG

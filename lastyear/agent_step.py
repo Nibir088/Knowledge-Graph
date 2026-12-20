@@ -64,6 +64,7 @@ import pyarrow.parquet as pq
 
 import lastyear_test as ly
 import qwen_step as qs
+import water_supply as ws
 from fg_network import scores
 
 VERSION = "agent-v1"
@@ -81,6 +82,11 @@ TOOLS = {
               "this year and last year",
     "soil": "the field's soil, 0-30 cm (POLARIS): texture, sand, clay, organic matter, pH, drainage, water "
             "holding, with uncertainty ranges",
+    "supply": "where the field's water comes from (surface or wells), how senior its water right is in the basin, "
+              "and the water supply upstream of its source this year and last year: snowpack, reservoir storage, "
+              "precipitation (% of normal), river flow",
+    "canal": "the canal system the field is on (canals, river at the intake) and what surveyed fields on the same "
+             "system grow now, how many changed, and how much of the system was fallow in past years",
 }
 MONTHS = [4, 5, 6, 7, 8, 9, 10]
 MON = {4: "Apr", 5: "May", 6: "Jun", 7: "Jul", 8: "Aug", 9: "Sep", 10: "Oct"}
@@ -200,9 +206,12 @@ def final_schema(classes):
 class Tools:
     """Tool results for one task and one view of the picked labels (mask)."""
 
-    def __init__(self, F: qs.Facts, S, task, mask, post, season=None, soil=None):
+    def __init__(self, F: qs.Facts, S, task, mask, post, season=None, soil=None, supply=None):
         d = S["T"][task]
-        self.season, self.soil = season, soil
+        self.season, self.soil, self.supply = season, soil, supply
+        if supply is not None:
+            r = np.flatnonzero(supply.canal != None)
+            self.canal_rows = pd.Series(r).groupby(supply.canal[r]).apply(np.asarray).to_dict()
         self.F, self.S, self.task, self.mask, self.post = F, S, task, mask, post
         self.yi, self.classes, self.copy = d["yi"], d["classes"], d["copy"]
         self.picked = np.flatnonzero(mask)
@@ -292,6 +301,31 @@ class Tools:
                "uncertainty_p5_p95": {"sand_pct": rng("soil_sand_pct"), "clay_pct": rng("soil_clay_pct"),
                                       "ksat_cm_hr": rng("soil_ksat_cmhr", 2)}}
         return {k2: v for k2, v in out.items() if v is not None}
+
+    def t_supply(self, r):
+        return self.supply.facts(r)
+
+    def t_canal(self, r):
+        W, key = self.supply, self.supply.canal[r]
+        if key is None:
+            return {"canal_system": "the field is not in a canal delivery area"}
+        info, rows = W.canal_info.get(key, {}), self.canal_rows[key]
+        task, classes, yi = self.task, self.classes, self.yi
+        sv = [j for j in rows if self.mask[j] and j != r]
+        now = [str(classes[yi[j]]) for j in sv]
+        chg = [str(classes[yi[j]]) for j in sv if self.last(j) is not None and self.last(j) != classes[yi[j]]]
+        out = {"canal_system": key, "canals_upstream": info.get("canals", [])[:4],
+               "rivers_at_intake": info.get("rivers", [])[:3], "fields_on_system": int(len(rows)),
+               "surveyed_fields_on_system": {"count": len(sv), f"{task}_now": qs.tally(now),
+                                             "changed_since_last_year": len(chg), "changed_to": qs.tally(chg)}}
+        fal = {}
+        for dd, H in enumerate(self.F.hist[:3], 1):
+            c = H.crop.iloc[rows].dropna().astype(str)
+            if len(c):
+                fal[str(self.F.year - dd)] = f"{(c == 'Fallow/Idle').mean():.0%}"
+        if fal:
+            out["share_of_system_fallow_by_year"] = fal
+        return out
 
     def t_model(self, r):
         p, c = self.post[r], self.copy[r]
@@ -435,7 +469,7 @@ class Chat:
 
 
 RULE_ORDER = ["model", "history", "season", "transitions", "satellite", "look_alike", "neighbours", "water",
-              "place", "soil"]
+              "place", "soil", "supply", "canal"]
 
 
 def rule_reply(conv, schema):
@@ -746,6 +780,16 @@ def main(argv=None):
         soil = None
         log("no POLARIS soil in the graph (scripts/polaris_soil.py): the soil tool and the soil baseline are left out")
     a.tools = [t for t in a.tools if t != "soil" or soil is not None]
+    try:
+        supply = ws.Supply(a.graph, S["f"].id, a.year, log=log)
+        S_w = dict(S, Xlast=np.hstack([S["Xlast"], supply.matrix()]).astype(np.float32))
+        S_r = dict(S, links=dict(S["links"], **supply.groups()),
+                   link_names=list(ly.LINKS) + ["canal_system", "same_river"])
+    except Exception as e:
+        supply = None
+        log(f"no water-supply chain ({type(e).__name__}: {e}): the supply and canal tools and the water baselines "
+            f"are left out")
+    a.tools = [t for t in a.tools if t not in ("supply", "canal") or supply is not None]
     log("facts ready")
     chat = Chat(a, ad / "cache.jsonl")
     one = None if a.no_oneshot else qs.Asker(SimpleNamespace(model=a.model, reasoning=a.reasoning,
@@ -782,7 +826,8 @@ def main(argv=None):
                     mask2[hold] = False
                     post2 = ly.cfg_proba(S, task, np.flatnonzero(mask2), s)[0]
                     cal = hold[np.argsort(post2[hold].max(1))[:a.calib]]
-                    T1, T2 = Tools(F, S, task, mask, post, season, soil), Tools(F, S, task, mask2, post2, season, soil)
+                    T1, T2 = (Tools(F, S, task, mask, post, season, soil, supply),
+                              Tools(F, S, task, mask2, post2, season, soil, supply))
                     mk = lambda r, T: card(task, a.year, classes, T.last(r), int(F.run[task][r]),
                                            [t for t in TOOLS if t in a.tools], a.max_calls)
                     jobs = [(r, T1, mk(r, T1)) for r in hard] + [(r, T2, mk(r, T2)) for r in cal]
@@ -864,6 +909,9 @@ def main(argv=None):
                         preds["CFGS"] = ly.cfg_proba(S_soil, task, sel, s)[0].argmax(1)
                         if season is not None:
                             preds["CFGNS"] = ly.cfg_proba(S_ns, task, sel, s)[0].argmax(1)
+                    if supply is not None:
+                        preds["CFGW"] = ly.cfg_proba(S_w, task, sel, s)[0].argmax(1)
+                        preds["CFGR"] = ly.cfg_proba(S_r, task, sel, s)[0].argmax(1)
                     for nm, col in (("ONE", "oneshot"), ("AGQ", "q_answer"), ("AG1", "orchestrator_v1"),
                                     ("AG2", "orchestrator")):
                         if col not in Hd:
@@ -879,6 +927,7 @@ def main(argv=None):
                     ch = d["changed"] & ~mask
                     row["season"] = season is not None
                     row["soil"] = soil is not None
+                    row["supply"] = supply is not None
                     for m, p in preds.items():
                         full = p.copy()
                         full[sel] = yi[sel]
@@ -905,7 +954,8 @@ GROUPS = [
     ("No LLM", {"F_NOW": "AlphaEarth classifier (F)", "F_LAST": "F + last year's labels",
                 "FG_LAST": "F + neighbours (G) + last year", "CFG": "Model: F + G + last-year prior",
                 "CFGN": "Model + NDVI/ET curves", "CFGS": "Model + POLARIS soil",
-                "CFGNS": "Model + NDVI/ET + soil"}),
+                "CFGNS": "Model + NDVI/ET + soil", "CFGW": "Model + upstream water supply",
+                "CFGR": "Model + river and canal links (G)"}),
     ("LLM alone", {"ONE": "One-shot Qwen (fixed facts)", "AGQ": "Agent: Qwen's own answer"}),
     ("Agent + orchestrator", {"AG1": "Orchestrator v1 (model picks crop)", "AG2": "Orchestrator v2 (Qwen picks crop)"}),
 ]
@@ -945,7 +995,8 @@ def report(ad: Path):
               f"{d.calls.mean():.1f} tool calls per field; faithful {d.faithful.mean():.0%}; parsed "
               f"{d.parsed.mean():.0%}" + (f"; v2 change threshold {d.threshold.mean():.2f}" if "threshold" in d else "")
               + ("; NDVI season tool on" if "season" in d and d.season.all() else "; no NDVI season tool")
-              + ("; soil tool on" if "soil" in d and d.soil.all() else "; no soil tool"), ""]
+              + ("; soil tool on" if "soil" in d and d.soil.all() else "; no soil tool")
+              + ("; supply and canal tools on" if "supply" in d and d.supply.all() else "; no supply tools"), ""]
         fs = sorted(ad.glob(f"answers_{task}_*.parquet"))
         if fs:
             L += analysis(pd.concat([pd.read_parquet(f) for f in fs]), task)

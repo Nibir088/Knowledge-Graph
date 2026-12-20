@@ -37,6 +37,8 @@ fallow) in 2023, for all 157k Utah fields, with only a few fields surveyed.
 | look_alike | the 10 surveyed fields whose AlphaEarth picture this year is most similar, and their crops |
 | season | monthly NDVI (greenness) and ET (water use), April–October, this year and last year, with a summary: peak month, green months, drops (cuttings, harvest) |
 | soil | POLARIS soil, 0–30 cm: texture, sand, clay, organic matter, pH, drainage (ksat), water holding, with p5–p95 ranges; does not change between years, so it says what the field can grow, not whether it changed |
+| supply | walks the graph upstream: field → place of use → water right → its main surface diversion point (else its canal's intake, else its own catchment) → every catchment upstream (flows_to); reports snowpack (April 1, % of median), reservoir storage (March, % of average and of capacity), precipitation (% of normal), river flow (this year vs last), this year and last year; plus the source kind (surface or wells) and seniority (earliest priority year, rank among active rights of the same kind in the HUC8) |
+| canal | the field's canal system (delivery area → canal network walked upstream to the river intake): canals, rivers at the intake, surveyed fields on the system (crop now, how many changed), share of the system fallow in each past year |
 | neighbours | surveyed linked fields: crop now, how many changed and to what |
 | water | water rights, priority year, sources, flow, canal delivery area |
 | place | acres, county, elevation, rain, temperature |
@@ -64,6 +66,8 @@ after thinking, in a JSON form the server enforces.
 | No LLM | Model + NDVI/ET curves | the same model with the season curves as inputs: does the LLM add anything beyond the data? |
 | No LLM | Model + POLARIS soil | the model with the soil summary as inputs |
 | No LLM | Model + NDVI/ET + soil | both |
+| No LLM | Model + upstream water supply | the model with the supply numbers (log % of normal this year and last year, flow ratio, seniority, surface, canal) as inputs |
+| No LLM | Model + river and canal links (G) | G with two more link types: same canal system, same named river or creek in the HUC8 |
 | LLM alone | One-shot Qwen | Qwen gets one fixed block of facts and answers once (`qwen_step.py`) |
 | LLM alone | Agent: Qwen's own answer | the agent's answer, no orchestrator |
 | Ours | Orchestrator v1 / v2 | agent + orchestrator |
